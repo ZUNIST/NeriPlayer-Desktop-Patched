@@ -107,7 +107,11 @@ function parseHeader(raw: any): ArtistHeader {
     name: String(artist.name || route.query.name || ''),
     alias: aliasList.join(' / ') || String(route.query.subtitle || ''),
     coverUrl: resolveNeteaseCoverSized('detail', artist.cover, artist.picUrl) || String(route.query.cover || ''),
-    avatarUrl: resolveNeteaseCoverSized('list', artist.avatar, artist.img1v1Url),
+    // 头像候选要覆盖网易云实际会返回的三种字段：img1v1Url / picUrl / avatar。
+    // 之前只有 avatar + img1v1Url，漏掉 picUrl，导致部分歌手（接口只给 picUrl）
+    // 一直停在 account_circle 占位图。最后再用路由带的 cover 兜底。
+    avatarUrl: resolveNeteaseCoverSized('list', artist.img1v1Url, artist.picUrl, artist.avatar)
+      || String(route.query.cover || ''),
     briefDesc: String(artist.briefDesc || ''),
     musicSize: Number(artist.musicSize) || 0,
     albumSize: Number(artist.albumSize) || 0,
@@ -120,7 +124,11 @@ async function load() {
   const request = ++generation
 
   const cacheKey = playlistDetailCacheKey('netease-artist-v2', id)
-  header.value = parseHeader(null)
+  // 不要把 header 预设成 parseHeader(null)：那是个非空对象，会让
+  // `v-if="isLoading && !header"` 永远不成立，网络慢时先渲染出
+  // 「默认头像 + 0 首 + 暂无歌曲」的假空页面，要等接口全回来才更新。
+  // 没有缓存命中时保持 null，让 loading 转圈真正显示。
+  header.value = null
   tracks.value = []
   albums.value = []
   isLoading.value = true
@@ -130,7 +138,7 @@ async function load() {
     header.value = detail.header
     tracks.value = detail.tracks
     albums.value = detail.albums
-    isLoading.value = false
+    // 缓存只是预览，网络请求仍在跑，保持 isLoading 让数据刷新可见
   })
 
   try {
