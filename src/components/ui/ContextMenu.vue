@@ -51,6 +51,29 @@ function itemIcon(item: ContextMenuItem) {
   return isActionItem(item) ? item.icon : undefined
 }
 
+function itemAvatar(item: ContextMenuItem) {
+  return isActionItem(item) ? item.avatarUrl : undefined
+}
+
+function avatarKey(item: ContextMenuItem) {
+  return isActionItem(item) ? String(item.id ?? item.label) : ''
+}
+
+/** 头像加载失败的记录，渲染时回退到人形图标 */
+const failedAvatars = ref(new Set<string>())
+
+function avatarFailed(item: ContextMenuItem) {
+  return failedAvatars.value.has(avatarKey(item))
+}
+
+function markAvatarFailed(item: ContextMenuItem) {
+  const key = avatarKey(item)
+  if (!key || failedAvatars.value.has(key)) return
+  const next = new Set(failedAvatars.value)
+  next.add(key)
+  failedAvatars.value = next
+}
+
 function itemShortcut(item: ContextMenuItem) {
   return isActionItem(item) ? item.shortcut : undefined
 }
@@ -258,7 +281,16 @@ onBeforeUnmount(() => {
               role="menuitem"
               @click="selectItem(item)"
             >
+              <img
+                v-if="itemAvatar(item) && !avatarFailed(item)"
+                class="context-menu-item__avatar"
+                :src="itemAvatar(item)"
+                alt=""
+                aria-hidden="true"
+                @error="markAvatarFailed(item)"
+              />
               <span
+                v-else
                 class="context-menu-item__icon material-symbols-rounded"
                 :class="{ empty: !itemIcon(item) }"
                 aria-hidden="true"
@@ -323,7 +355,10 @@ onBeforeUnmount(() => {
 
   &:hover,
   &:focus-visible {
-    background: var(--md-surface-container-highest);
+    // 之前用 surface-container-highest，和菜单底色 surface-container-high
+    // 只差一级，在播放页的深底上几乎看不出。掺入主题色后 hover 明确可见，
+    // 但不盖住文字（on-surface 对比度不受影响）。
+    background: color-mix(in srgb, var(--md-primary) 16%, var(--md-surface-container-highest));
   }
 
   &:focus-visible {
@@ -362,6 +397,16 @@ onBeforeUnmount(() => {
   &.empty {
     visibility: hidden;
   }
+}
+
+.context-menu-item__avatar {
+  display: block;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: none;
+  background: var(--md-surface-container-highest);
 }
 
 .context-menu-item__label {

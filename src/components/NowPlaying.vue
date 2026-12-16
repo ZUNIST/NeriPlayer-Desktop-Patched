@@ -94,6 +94,7 @@ import { writeClipboardText } from '@/utils/clipboard'
 import { playbackSessionTrackKey } from '@/modules/playback/playbackRequest'
 import { createLogger } from '@/utils/logger'
 import { getTrackCoverUrl } from '@/utils/trackCover'
+import { resolveNeteaseCover } from '@/utils/neteaseCover'
 import { summarizeLogError } from '@/utils/logSanitizer'
 import { neteaseSongArtists } from '@/modules/library/artistNavigation'
 import { artistNavigationTargetKey, artistSearchRoute, resolveBiliArtistUploader } from '@/modules/library/artistTrackNavigation'
@@ -932,7 +933,12 @@ defineExpose({
 
 // 右键菜单（歌曲名/歌手复制 + 封面保存）
 const contextMenu = ref({ show: false, x: 0, y: 0, type: '' as 'title' | 'artist' | 'cover' | 'artist-page' })
-const artistLinks = ref<Array<{ id: string; name: string; route: { name: string; params: Record<string, string>; query?: Record<string, string> } }>>([])
+const artistLinks = ref<Array<{
+  id: string
+  name: string
+  avatarUrl?: string
+  route: { name: string; params: Record<string, string>; query?: Record<string, string> }
+}>>([])
 const artistLinkTrackId = ref('')
 const artistLinksLoading = ref(false)
 
@@ -955,6 +961,7 @@ async function openArtistPage(event: MouseEvent) {
       const creators = await invoke<Array<{ id: string; name: string; cover_url: string | null }>>('resolve_youtube_creators', { artist: track.artist })
       links = creators.map(creator => ({
         id: creator.id, name: creator.name,
+        avatarUrl: creator.cover_url || undefined,
         route: { name: 'youtube-artist', params: { browseId: creator.id }, query: { name: creator.name, cover: creator.cover_url || '' } },
       }))
       if (!links.length) {
@@ -979,6 +986,7 @@ async function openArtistPage(event: MouseEvent) {
       }
       links = [{
         id: uploader.id, name: uploader.name,
+        avatarUrl: uploader.cover_url || undefined,
         route: { name: 'bili-artist', params: { mid: uploader.id }, query: { name: uploader.name, cover: uploader.cover_url || '' } },
       }]
     } else if (source === 'netease') {
@@ -1003,6 +1011,10 @@ async function openArtistPage(event: MouseEvent) {
       artistLinks.value = links
       artistLinkTrackId.value = track.id
       contextMenu.value = { show: true, x: event.clientX, y: event.clientY, type: 'artist-page' }
+      // 头像异步补齐：菜单先弹（此时是人形图标），取到一个更新一个。
+      // 网易云没有批量头像接口，只能逐个拉详情；并发且失败静默，
+      // 绝不阻塞菜单弹出，切歌后旧结果也不会写回。
+      if (source === 'netease') void loadNeteaseArtistAvatars(links, track.id, targetKey)
     }
   } catch (error) {
     if (artistNavigationTargetKey(player.currentTrack) !== targetKey) return
@@ -1011,6 +1023,41 @@ async function openArtistPage(event: MouseEvent) {
   } finally {
     artistLinksLoading.value = false
   }
+}
+
+/** 歌手头像的内存缓存：同一首歌反复开菜单不该反复打接口（网络慢时尤其明显） */
+const artistAvatarCache = new Map<string, string>()
+
+async function loadNeteaseArtistAvatars(
+  links: Array<{ id: string; name: string; avatarUrl?: string; route: { name: string; params: Record<string, string>; query?: Record<string, string> } }>,
+  trackId: string,
+  targetKey: string,
+) {
+  await Promise.all(links.map(async (link) => {
+    const cached = artistAvatarCache.get(link.id)
+    if (cached) {
+      applyArtistAvatar(link.id, cached, trackId, targetKey)
+      return
+    }
+    try {
+      const detail = await invoke<any>('get_netease_artist_detail', { artistId: Number(link.id) })
+      const artist = detail?.data?.artist || detail?.artist || {}
+      const url = resolveNeteaseCover(artist.img1v1Url, artist.picUrl, artist.avatar)
+      if (!url) return
+      artistAvatarCache.set(link.id, url)
+      applyArtistAvatar(link.id, url, trackId, targetKey)
+    } catch (error) {
+      // 头像加载失败保持人形图标，不打扰用户
+      log.warn('load artist avatar failed:', link.id, error)
+    }
+  }))
+}
+
+function applyArtistAvatar(id: string, url: string, trackId: string, targetKey: string) {
+  if (artistLinkTrackId.value !== trackId) return
+  if (artistNavigationTargetKey(player.currentTrack) !== targetKey) return
+  const link = artistLinks.value.find(item => item.id === id)
+  if (link && !link.avatarUrl) link.avatarUrl = url
 }
 
 watch(() => player.hasPlaybackSession, (hasSession) => {
@@ -1024,7 +1071,12 @@ watch(() => player.hasPlaybackSession, (hasSession) => {
 
 const contextMenuItems = computed<ContextMenuItem[]>(() => {
   if (contextMenu.value.type === 'artist-page') {
-    return artistLinks.value.map(artist => ({ id: artist.id, label: artist.name, icon: 'person' }))
+    return artistLinks.value.map(artist => ({
+      id: artist.id,
+      label: artist.name,
+      icon: 'person',
+      avatarUrl: artist.avatarUrl,
+    }))
   }
   const track = player.currentTrack
   if (contextMenu.value.type === 'title') {
