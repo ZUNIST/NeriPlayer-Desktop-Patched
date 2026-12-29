@@ -1,6 +1,7 @@
-use crate::error::{AppError, AppResult};
-use crate::library::playlist;
 use crate::state::{AppState, TrackInfo, TrackSource};
+use neri_common::error::{AppError, AppResult};
+use neri_library::library::playlist;
+use neri_library::sync::models::trimmed_text;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -35,9 +36,9 @@ fn local_match_rank(
     let payload = track.sync_payload.as_ref();
     let exact = payload.is_some_and(|song| {
         matches!(
-            song.matched_lyric_source.as_deref(),
+            trimmed_text(song.matched_lyric_source.as_deref()),
             Some("CLOUD_MUSIC" | "NETEASE")
-        ) && song.matched_song_id.as_deref() == Some(song_id)
+        ) && trimmed_text(song.matched_song_id.as_deref()) == Some(song_id)
     });
     if exact {
         return Some((0, if known_duration { difference } else { u64::MAX }));
@@ -367,7 +368,7 @@ mod tests {
     #[test]
     fn matched_id_precedes_metadata_and_allows_unknown_duration() {
         let mut local = track();
-        local.sync_payload = Some(crate::sync::models::SyncSong {
+        local.sync_payload = Some(neri_model::sync::models::SyncSong {
             matched_lyric_source: Some("CLOUD_MUSIC".into()),
             matched_song_id: Some("7".into()),
             ..Default::default()

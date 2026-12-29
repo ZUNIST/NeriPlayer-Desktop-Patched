@@ -45,6 +45,7 @@ function load(source, dependencies = {}) {
 }
 
 const settingsModule = load(await read('../src/stores/settings.ts'), {
+  '@/modules/neural/karaoke': load(await read('../src/modules/neural/karaoke.ts'), { '@tauri-apps/api/core': bridge }),
   pinia,
   vue,
   '@tauri-apps/api/core': bridge,
@@ -52,8 +53,18 @@ const settingsModule = load(await read('../src/stores/settings.ts'), {
   '@/modules/audioEffects/model': await loadAudioEffectsModel(),
   '@/modules/desktopLyrics/style': load(await read('../src/modules/desktopLyrics/style.ts')),
   '@/modules/shortcuts/bindings': load(await read('../src/modules/shortcuts/bindings.ts'), {
-    './platform': load(await read('../src/modules/shortcuts/platform.ts')),
+    './platform': load(await read('../src/modules/shortcuts/platform.ts'), {
+      '@/utils/platform': load(await read('../src/utils/platform.ts')),
+    }),
   }),
+  '@/modules/lyrics/lyricSourcePreference': load(await read('../src/modules/lyrics/lyricSourcePreference.ts')),
+  '@/modules/settings/uiScaleRange': load(await read('../src/modules/settings/uiScaleRange.ts')),
+  '@/modules/settings/textScale': load(await read('../src/modules/settings/textScale.ts')),
+  '@/modules/settings/appIcon': load(await read('../src/modules/settings/appIcon.ts')),
+  '@/utils/theme/cleanScheme': load(await read('../src/utils/theme/cleanScheme.ts')),
+  '@/modules/library/libraryTabOrder': load(await read('../src/modules/library/libraryTabOrder.ts')),
+  '@/modules/home/homeLayout': load(await read('../src/modules/home/homeLayout.ts')),
+  '@/modules/insight/musicMood': load(await read('../src/modules/insight/musicMood.ts')),
 })
 
 let cases = 0

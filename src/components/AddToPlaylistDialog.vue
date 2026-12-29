@@ -6,10 +6,13 @@ import type { TrackInfo } from '@/stores/player'
 import { useToastStore } from '@/stores/toast'
 import M3Input from '@/components/ui/M3Input.vue'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
+import ModAddTargets from '@/components/mods/source/ModAddTargets.vue'
 import { localPlaylistDisplayName } from '@/modules/library/localPlaylists'
-import { resolveNeteaseCover } from '@/utils/neteaseCover'
+import { toBackendTrack } from '@/modules/lyrics/syncTrackPayload'
 import { useEscapeClose } from '@/composables/useEscapeClose'
+import { isBackendCover } from '@/utils/cover/serverCover'
 import { createLogger } from '@/utils/logger'
+import { runPageWork } from '@/modules/persistence/pageWork'
 
 const log = createLogger('add-to-playlist')
 
@@ -36,8 +39,9 @@ interface PlaylistInfo {
 }
 
 /// B 站图床带防盗链，必须走后端代理组件；其余来源直接 img
-function isBilibiliCover(url: string | null): boolean {
-  return !!url && /hdslb\.com/.test(url)
+/// B 站图床要带 Referer，音乐服务器要由后端签名：两种都不能直接交给 <img>
+function needsCoverProxy(url: string | null): boolean {
+  return !!url && (/hdslb\.com/.test(url) || isBackendCover(url))
 }
 
 /// 加载失败的封面回退到图标，避免破图占位
@@ -52,7 +56,6 @@ function coverFor(pl: PlaylistInfo): string | null {
 }
 
 const playlists = ref<PlaylistInfo[]>([])
-const neteasePlaylists = ref<PlaylistInfo[]>([])
 const isLoading = ref(false)
 const isSubmitting = ref(false)
 const showCreateInput = ref(false)
@@ -86,56 +89,6 @@ async function loadPlaylists() {
   try {
     await loadRequest
   } catch { /* 错误已记录 */ }
-  void loadNeteasePlaylists()
-}
-
-/// 加载登录账号的网易云歌单；只保留自建歌单（收藏的他人歌单不可写）
-async function loadNeteasePlaylists() {
-  try {
-    const data = await invoke<any>('get_user_playlists', { platform: 'netease' })
-    const list: any[] = data?.playlist || []
-    neteasePlaylists.value = list
-      // subscribed：收藏的他人歌单不可写；specialType===5 是「我喜欢的音乐」，只能走红心接口
-      .filter(pl => pl?.id && !pl.subscribed && pl.specialType !== 5)
-      .map(pl => ({
-        id: pl.id,
-        name: pl.name,
-        track_count: pl.trackCount ?? 0,
-        modified_at: 0,
-        // 网易云返回的是 http:// 封面，需转 https 并统一尺寸，否则图片会被拦
-        cover_url: resolveNeteaseCover(pl.coverImgUrl, pl.picUrl) || null,
-      }))
-  } catch (e) {
-    // 未登录或请求失败：不展示这一组，不影响本地歌单
-    neteasePlaylists.value = []
-  }
-}
-
-/// 把当前选中曲目里网易云来源的部分加入云端歌单
-async function addToNeteasePlaylist(playlistId: number) {
-  const targets = targetTracks()
-  if (targets.length === 0 || isSubmitting.value) return
-  const ids = targets
-    .map(track => {
-      const match = /^netease:(\d+)$/.exec(track.id)
-      return match ? Number(match[1]) : null
-    })
-    .filter((id): id is number => id !== null)
-  if (ids.length === 0) {
-    toast.error(t('library.add_to_playlist_failed'))
-    return
-  }
-  isSubmitting.value = true
-  try {
-    await invoke('add_tracks_to_netease_playlist', { playlistId, songIds: ids })
-    toast.success(t('library.added_to_playlist'))
-    emit('update:open', false)
-  } catch (e) {
-    log.error('Add to netease playlist failed:', e)
-    toast.error(t('library.add_to_playlist_failed'))
-  } finally {
-    isSubmitting.value = false
-  }
 }
 
 function targetTracks(): TrackInfo[] {
@@ -175,12 +128,14 @@ async function createAndAdd() {
   if (!newName.value.trim() || targets.length === 0 || isSubmitting.value) return
   isSubmitting.value = true
   try {
-    const pl = await invoke<PlaylistInfo>('create_playlist', { name: newName.value.trim() })
-    if (targets.length === 1) {
-      await invoke('add_to_playlist', { playlistId: pl.id, track: toBackendTrack(targets[0]) })
-    } else {
-      await invoke('add_tracks_to_playlist', { playlistId: pl.id, tracks: targets.map(toBackendTrack) })
-    }
+    await runPageWork(async () => {
+      const pl = await invoke<PlaylistInfo>('create_playlist', { name: newName.value.trim() })
+      if (targets.length === 1) {
+        await invoke('add_to_playlist', { playlistId: pl.id, track: toBackendTrack(targets[0]) })
+      } else {
+        await invoke('add_tracks_to_playlist', { playlistId: pl.id, tracks: targets.map(toBackendTrack) })
+      }
+    })
     toast.success(t('library.added_to_playlist'))
     emit('update:open', false)
   } catch (e) {
@@ -203,29 +158,6 @@ onMounted(() => {
   void loadPlaylists()
 })
 
-function inferSource(track: TrackInfo) {
-  if (track.id.startsWith('netease:')) return 'netease'
-  if (track.id.startsWith('qq:')) return 'qq'
-  if (track.id.startsWith('bilibili:')) return 'bilibili'
-  if (track.id.startsWith('youtube:')) return 'youtube'
-  return 'local'
-}
-
-function toBackendTrack(track: TrackInfo) {
-  return {
-    id: track.id,
-    title: track.title,
-    artist: track.artist,
-    album: track.album || '',
-    duration_ms: track.durationMs || 0,
-    source: inferSource(track),
-    url: track.audioUrl || '',
-    cover_url: track.coverUrl || null,
-    added_at: Math.max(0, Math.round(track.addedAt || 0)),
-    sync_payload: track.syncPayload ?? null,
-    playlist_key: track.playlistKey ?? null,
-  }
-}
 </script>
 
 <template>
@@ -273,8 +205,8 @@ function toBackendTrack(track: TrackInfo) {
             </button>
           </div>
 
-          <!-- 本地 + 云端歌单共用一个滚动区，避免两个列表互相挤压 -->
-          <div class="atp-scroll">
+          <ModAddTargets :tracks="targetTracks()" @done="close" />
+
           <!-- 歌单列表 -->
           <TransitionGroup v-if="playlists.length > 0" tag="div" name="atp-list" class="atp-list" appear>
             <div
@@ -287,7 +219,7 @@ function toBackendTrack(track: TrackInfo) {
             >
               <div class="atp-item-icon" :class="{ 'has-cover': coverFor(pl) }">
                 <BilibiliCoverImage
-                  v-if="coverFor(pl) && isBilibiliCover(pl.cover_url)"
+                  v-if="coverFor(pl) && needsCoverProxy(pl.cover_url)"
                   :src="pl.cover_url!"
                   class="atp-item-cover"
                 >
@@ -315,47 +247,8 @@ function toBackendTrack(track: TrackInfo) {
             <span class="material-symbols-rounded">progress_activity</span>
           </div>
 
-          <div v-else-if="!isLoading && neteasePlaylists.length === 0" class="atp-empty">
+          <div v-else-if="!isLoading" class="atp-empty">
             <p>{{ t('library.playlist_empty_title') }}</p>
-          </div>
-
-          <!-- 网易云歌单：登录后可用，仅自建歌单可写 -->
-          <template v-if="neteasePlaylists.length > 0">
-            <div class="atp-section-label">{{ t('library.tab_netease_playlists') }}</div>
-            <div class="atp-list">
-              <div
-                v-for="pl in neteasePlaylists"
-                :key="'ne-' + pl.id"
-                class="atp-item"
-                :class="{ disabled: isSubmitting }"
-                @click="addToNeteasePlaylist(pl.id)"
-              >
-                <div class="atp-item-icon" :class="{ 'has-cover': coverFor(pl) }">
-                  <BilibiliCoverImage
-                    v-if="coverFor(pl) && isBilibiliCover(pl.cover_url)"
-                    :src="pl.cover_url!"
-                    class="atp-item-cover"
-                  >
-                    <span class="material-symbols-rounded filled" style="font-size: 20px">queue_music</span>
-                  </BilibiliCoverImage>
-                  <img
-                    v-else-if="coverFor(pl)"
-                    :src="pl.cover_url!"
-                    referrerpolicy="no-referrer"
-                    loading="lazy"
-                    class="atp-item-cover"
-                    alt=""
-                    @error="markCoverFailed(pl.id)"
-                  />
-                  <span v-else class="material-symbols-rounded filled" style="font-size: 20px">cloud</span>
-                </div>
-                <div class="atp-item-info">
-                  <div class="atp-item-name">{{ pl.name }}</div>
-                  <div class="atp-item-count">{{ t('library.track_count', { count: pl.track_count }) }}</div>
-                </div>
-              </div>
-            </div>
-          </template>
           </div>
         </div>
       </div>
@@ -371,8 +264,9 @@ function toBackendTrack(track: TrackInfo) {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(4px);
+  background: rgb(0 0 0 / 0.32);
+  -webkit-backdrop-filter: blur(6px) saturate(1.1);
+  backdrop-filter: blur(6px) saturate(1.1);
 }
 
 .atp-dialog {
@@ -380,15 +274,13 @@ function toBackendTrack(track: TrackInfo) {
   max-width: calc(100vw - 48px);
   height: min(70vh, 640px);
   max-height: calc(100vh - 48px);
-  background: var(--md-surface-container-high);
-  border-radius: 28px;
+  background: var(--clean-dialog-surface);
+  border-radius: var(--radius-xl);
   padding: 24px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  box-shadow:
-    0 8px 32px rgba(0, 0, 0, 0.35),
-    0 2px 8px rgba(0, 0, 0, 0.2);
+  box-shadow: var(--shadow-3), 0 0 0 1px var(--hairline);
 }
 
 .atp-header {
@@ -445,7 +337,7 @@ function toBackendTrack(track: TrackInfo) {
 }
 
 .atp-create-label {
-  font-size: 14px;
+  font-size: var(--fs-14);
   font-weight: 600;
   color: var(--md-primary);
 }
@@ -464,8 +356,8 @@ function toBackendTrack(track: TrackInfo) {
 }
 
 .atp-create-btn {
-  width: 48px;
-  height: 48px;
+  width: 40px;
+  height: 40px;
   margin-bottom: 2px;
   border-radius: var(--radius-full);
   background: var(--md-primary);
@@ -481,29 +373,16 @@ function toBackendTrack(track: TrackInfo) {
   &:hover { opacity: 0.9; }
 }
 
-/* 本地与云端歌单共用同一个滚动区 */
-.atp-scroll {
-  flex: 1;
+.atp-list {
+  display: flex;
+  flex-direction: column;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: none;
+  gap: 2px;
 
   &::-webkit-scrollbar { display: none; }
-}
-
-.atp-section-label {
-  margin: 12px 4px 6px;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.4px;
-  color: var(--md-on-surface-variant);
-}
-
-.atp-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
 }
 
 .atp-item {
@@ -551,7 +430,7 @@ function toBackendTrack(track: TrackInfo) {
 .atp-item-info { flex: 1; min-width: 0; }
 
 .atp-item-name {
-  font-size: 14px;
+  font-size: var(--fs-14);
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -559,7 +438,7 @@ function toBackendTrack(track: TrackInfo) {
 }
 
 .atp-item-count {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--md-on-surface-variant);
   margin-top: 2px;
 }
@@ -568,7 +447,7 @@ function toBackendTrack(track: TrackInfo) {
   text-align: center;
   padding: 24px;
   color: var(--md-on-surface-variant);
-  font-size: 14px;
+  font-size: var(--fs-14);
 }
 
 .atp-loading {

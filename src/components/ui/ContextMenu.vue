@@ -23,6 +23,8 @@ const emit = defineEmits<{
   click: [item: ContextMenuActionItem]
 }>()
 
+defineSlots<{ icon?: (props: { item: ContextMenuActionItem }) => unknown }>()
+
 const menuRef = ref<HTMLElement | null>(null)
 const menuPosition = ref<ContextMenuPosition>({ x: 0, y: 0 })
 const isPositioned = ref(false)
@@ -51,27 +53,8 @@ function itemIcon(item: ContextMenuItem) {
   return isActionItem(item) ? item.icon : undefined
 }
 
-function itemAvatar(item: ContextMenuItem) {
-  return isActionItem(item) ? item.avatarUrl : undefined
-}
-
-function avatarKey(item: ContextMenuItem) {
-  return isActionItem(item) ? String(item.id ?? item.label) : ''
-}
-
-/** 头像加载失败的记录，渲染时回退到人形图标 */
-const failedAvatars = ref(new Set<string>())
-
-function avatarFailed(item: ContextMenuItem) {
-  return failedAvatars.value.has(avatarKey(item))
-}
-
-function markAvatarFailed(item: ContextMenuItem) {
-  const key = avatarKey(item)
-  if (!key || failedAvatars.value.has(key)) return
-  const next = new Set(failedAvatars.value)
-  next.add(key)
-  failedAvatars.value = next
+function itemNote(item: ContextMenuItem) {
+  return isActionItem(item) ? item.note : undefined
 }
 
 function itemShortcut(item: ContextMenuItem) {
@@ -281,21 +264,15 @@ onBeforeUnmount(() => {
               role="menuitem"
               @click="selectItem(item)"
             >
-              <img
-                v-if="itemAvatar(item) && !avatarFailed(item)"
-                class="context-menu-item__avatar"
-                :src="itemAvatar(item)"
-                alt=""
-                aria-hidden="true"
-                @error="markAvatarFailed(item)"
-              />
               <span
-                v-else
                 class="context-menu-item__icon material-symbols-rounded"
                 :class="{ empty: !itemIcon(item) }"
                 aria-hidden="true"
-              >{{ itemIcon(item) }}</span>
-              <span class="context-menu-item__label">{{ itemLabel(item) }}</span>
+              ><slot name="icon" :item="item">{{ itemIcon(item) }}</slot></span>
+              <span class="context-menu-item__label">
+                {{ itemLabel(item) }}
+                <span v-if="itemNote(item)" class="context-menu-item__note">{{ itemNote(item) }}</span>
+              </span>
               <span v-if="itemShortcut(item)" class="context-menu-item__shortcut">
                 {{ itemShortcut(item) }}
               </span>
@@ -322,14 +299,20 @@ onBeforeUnmount(() => {
   max-height: calc(100vh - 16px);
   max-height: calc(100dvh - 16px);
   overflow-y: auto;
-  padding: 4px 0;
-  border: 1px solid var(--md-outline-variant);
-  border-radius: var(--radius-md, 12px);
-  background: var(--md-surface-container-high);
-  box-shadow:
-    0 8px 32px rgba(0, 0, 0, 0.28),
-    0 2px 8px rgba(0, 0, 0, 0.15);
+  padding: 5px 0;
+  border: 0;
+  border-radius: var(--radius-md, 14px);
+  /* Clean 菜单：浅色白底、深色抬一档的中性面，细描边 + 柔和投影 */
+  background: color-mix(in srgb, var(--md-surface-container-lowest) 94%, transparent);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4);
+  backdrop-filter: blur(24px) saturate(1.4);
+  box-shadow: var(--shadow-3), 0 0 0 1px var(--hairline);
   transform-origin: top left;
+}
+
+/* 整个选择器写在 :global() 里；:global(.dark-theme) & 会被编译成只剩 .dark-theme，把菜单底色刷到整个 html 上 */
+:global(.dark-theme .context-menu-panel) {
+  background: color-mix(in srgb, var(--md-surface-container-high) 94%, transparent);
 }
 
 .context-menu-item {
@@ -337,16 +320,16 @@ onBeforeUnmount(() => {
   grid-template-columns: 24px minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
-  width: calc(100% - 8px);
-  min-height: 40px;
-  margin: 0 4px;
-  padding: 8px 12px;
+  width: calc(100% - 10px);
+  min-height: 34px;
+  margin: 0 5px;
+  padding: 6px 10px;
   border: 0;
   border-radius: var(--radius-sm, 8px);
   background: transparent;
   color: var(--md-on-surface);
   font: inherit;
-  font-size: 14px;
+  font-size: var(--fs-13);
   font-weight: 500;
   line-height: 20px;
   text-align: left;
@@ -355,11 +338,10 @@ onBeforeUnmount(() => {
 
   &:hover,
   &:focus-visible {
-    // 之前用 surface-container-highest，和菜单底色 surface-container-high
-    // 只差一级，在播放页的深底上几乎看不出。掺入主题色后 hover 明确可见，
-    // 但不盖住文字（on-surface 对比度不受影响）。
-    background: color-mix(in srgb, var(--md-primary) 16%, var(--md-surface-container-highest));
+    background: var(--state-hover);
   }
+
+  &:active:not(:disabled) { background: var(--state-pressed); }
 
   &:focus-visible {
     outline: 2px solid var(--md-primary);
@@ -391,22 +373,14 @@ onBeforeUnmount(() => {
   justify-content: center;
   width: 24px;
   height: 24px;
-  font-size: 20px;
-  color: currentColor;
+  font-size: 19px;
+  color: var(--md-on-surface-variant);
+
+  .danger & { color: currentColor; }
 
   &.empty {
     visibility: hidden;
   }
-}
-
-.context-menu-item__avatar {
-  display: block;
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  object-fit: cover;
-  flex: none;
-  background: var(--md-surface-container-highest);
 }
 
 .context-menu-item__label {
@@ -414,10 +388,21 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
+.context-menu-item__note {
+  display: block;
+  overflow: hidden;
+  color: var(--md-on-surface-variant);
+  font-size: var(--fs-12);
+  font-weight: 400;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .context-menu-item__shortcut {
   margin-left: 8px;
   color: var(--md-on-surface-variant);
-  font-size: 12px;
+  font-size: var(--fs-12);
   font-weight: 400;
   line-height: 18px;
   white-space: nowrap;
@@ -425,9 +410,8 @@ onBeforeUnmount(() => {
 
 .context-menu-separator {
   height: 1px;
-  margin: 4px 12px;
-  background: var(--md-outline-variant);
-  opacity: 0.7;
+  margin: 5px 12px;
+  background: var(--hairline);
 }
 
 .context-menu-enter-active {

@@ -3,23 +3,15 @@
 // macOS 用 Command，Windows / Linux 用 Ctrl。三端统一走 primaryModifier()
 // 判断，避免各处散落 metaKey/ctrlKey 分支。
 
-export type DesktopPlatform = 'mac' | 'windows' | 'linux'
-
-function rawPlatform(): string {
-  // 模块加载时就会调用；Node 20 等非浏览器环境没有全局 navigator
-  if (typeof navigator === 'undefined') return ''
-  const data = (navigator as unknown as { userAgentData?: { platform?: string } }).userAgentData
-  return (data?.platform || navigator.platform || navigator.userAgent || '').toLowerCase()
-}
-
-export function detectPlatform(): DesktopPlatform {
-  const value = rawPlatform()
-  if (/mac|iphone|ipad|darwin/.test(value)) return 'mac'
-  if (/win/.test(value)) return 'windows'
-  return 'linux'
-}
+import { detectPlatform } from '@/utils/platform'
 
 export const isMacPlatform = detectPlatform() === 'mac'
+export const isWindowsPlatform = detectPlatform() === 'windows'
+export const isLinuxPlatform = detectPlatform() === 'linux'
+
+/// 全局鼠标钩子只在 Windows 上存在：其它平台没有原生鼠标钩子，
+/// 全局鼠标键只是应用内生效，此时不能因为存在全局绑定就跳过应用内动作。
+export const hasNativeMouseHook = isWindowsPlatform
 
 /// 主修饰键是否按下：macOS 为 ⌘，其余为 Ctrl
 export function hasPrimaryModifier(event: KeyboardEvent): boolean {
@@ -51,4 +43,14 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   // range 原生依赖方向键调值，必须视为可输入目标，否则全局方向键快捷键会劫持所有
   // 滑条（设置页音量/淡入淡出/模糊等 12+ 个滑条无法键盘调节，UI-003）
   return !['checkbox', 'radio', 'button', 'submit', 'reset', 'color'].includes(type)
+}
+
+const SLIDER_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
+
+/// 这次按键是否该留给焦点所在的控件。滑条只用方向键一类的键调值，
+/// 拖过它之后焦点会留在上面，空格暂停、M 静音这些快捷键不能因此失灵
+export function ownsKey(target: EventTarget | null, key: string): boolean {
+  if (!isEditableTarget(target)) return false
+  if (target instanceof HTMLInputElement && target.type === 'range') return SLIDER_KEYS.has(key)
+  return true
 }

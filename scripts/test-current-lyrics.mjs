@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import ts from 'typescript'
+import { subtitle } from './bili-subtitle-test-loader.mjs'
+import { loadServerModules } from './server-module-loader.mjs'
+import { loadSourceModules } from './source-module-loader.mjs'
 
 async function loadModule(path, dependencies) {
   const source = await readFile(new URL(path, import.meta.url), 'utf8')
@@ -32,17 +35,21 @@ const watchers = []
 function trigger() {
   for (const watcher of watchers) {
     const next = watcher.source()
-    if (next === watcher.last) continue
+    if (watcher.many ? next.every((value, index) => value === watcher.last[index]) : next === watcher.last) continue
+    const { last } = watcher
     watcher.last = next
-    watcher.callback(next)
+    watcher.callback(next, last, () => {})
   }
 }
 const vue = {
   ref: value => ({ value }),
   shallowRef: value => ({ value }),
   computed: getter => ({ get value() { return getter() } }),
-  watch: (source, callback) => {
-    watchers.push({ source, callback, last: source() })
+  watch: (watched, callback) => {
+    const read = one => (typeof one === 'function' ? one() : one.value)
+    const many = Array.isArray(watched)
+    const source = () => (many ? watched.map(read) : read(watched))
+    watchers.push({ source, many, callback, last: source() })
     return () => {}
   },
 }
@@ -74,6 +81,7 @@ const wordTimed = [
 
 const player = { hasPlaybackSession: true, isLoadingAudio: false, durationMs: 0, loadedPlaybackTrackKey: null,
   currentTrack: { id: 'netease:1', title: '歌', artist: '人', durationMs: 0 },
+  downloadedTrackForPlayback: () => undefined,
 }
 const settings = { defaultLyricSource: 'automatic', preferWordTimedLyrics: true }
 const sources = new Map()
@@ -99,6 +107,15 @@ const { useCurrentLyricsStore } = await loadModule('../src/stores/currentLyrics.
   '@tauri-apps/api/core': { invoke: async () => [] },
   '@/stores/player': { usePlayerStore: () => player },
   '@/stores/settings': { useSettingsStore: () => settings },
+  '@/modules/lyrics/biliSubtitle': subtitle,
+  '@/modules/lyrics/autoLyricConfirm': await loadModule('../src/modules/lyrics/autoLyricConfirm.ts', {
+    // 本脚本的 vue 桩不做响应式，这里同样原样返回
+    vue: { reactive: value => value }, './lyricSearchTitle': await loadModule('../src/modules/lyrics/lyricSearchTitle.ts', {}),
+  }),
+  '@/modules/lyrics/biliSubtitleLoader': {
+    biliSubtitleRevision: { value: 0 },
+    loadBiliSubtitleLyrics: async () => ({ source: 'bilibili_cc', lines: [] }),
+  },
   '@/modules/lyrics/lyricsCache': {
     getCachedLyrics: async () => cached,
     saveCachedLyrics: async (track, lines) => { cacheWrites.push([track.id, lines]) },
@@ -146,6 +163,8 @@ const { useCurrentLyricsStore } = await loadModule('../src/stores/currentLyrics.
     lyricSourceOf: track => sources.get(track.id) ?? null,
     rememberLyricSource: (track, source) => { if (source) sources.set(track.id, source); else sources.delete(track.id) },
   },
+  ...loadServerModules(),
+  ...loadSourceModules(['@/modules/lyrics/modLyrics', '@/modules/mods/songRef'], { vue }),
   '@/modules/playback/playbackSource': { getPlaybackSourceKind: track => track.id.split(':')[0] },
   '@/modules/playback/playbackRequest': {
     playbackSessionTrackKey: (has, playlistKey, id) => (has && id ? playlistKey || id : 'empty'),

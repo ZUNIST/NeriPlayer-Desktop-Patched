@@ -4,6 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { usePlayerStore, type TrackInfo } from '@/stores/player'
+import { useIncrementalList } from '@/composables/useIncrementalList'
 import { useTrackActivation } from '@/composables/useTrackActivation'
 import {
   groupLocalArtists,
@@ -29,6 +30,7 @@ const tracks = ref<TrackInfo[]>([])
 const searchQuery = ref('')
 const trackMenuRef = ref<InstanceType<typeof TrackContextMenu> | null>(null)
 const filteredTracks = computed(() => filterAndRank(searchQuery.value, tracks.value, trackSearchTokens))
+const { visibleItems: visibleTracks, onScroll } = useIncrementalList(() => filteredTracks.value)
 
 const artistName = computed(() => String(route.params.name ?? ''))
 const totalDurationMs = computed(() =>
@@ -46,16 +48,18 @@ function formatTotal(ms: number): string {
 
 async function load() {
   loading.value = true
+  // 离场动画期间旧页面还活着，route 已指向别处：打开时就取好歌手名，加载完不会找错、记错
+  const name = artistName.value
   try {
     const all = await loadArtistSourceTracks()
-    const wanted = localArtistStableKey(artistName.value)
+    const wanted = localArtistStableKey(name)
     const artist = groupLocalArtists(all, t('library.local_artist_unknown')).find(
       (entry) => entry.key === wanted,
     )
     tracks.value = artist?.tracks ?? []
     recordPlaylistOpen({
       source: 'localArtist',
-      name: artist?.name || artistName.value,
+      name: artist?.name || name,
       coverUrl: tracks.value.find(track => track.coverUrl)?.coverUrl,
       trackCount: tracks.value.length,
     })
@@ -76,15 +80,16 @@ function shufflePlay() {
 }
 
 function playTrack(track: TrackInfo) {
-  player.playAll(filteredTracks.value, track.id)
+  // 搜索只用来定位歌曲：点击后仍按完整列表排队，从这首开始播放，不把队列缩成搜索结果
+  player.playAll(tracks.value, track.id)
 }
 
 onMounted(load)
 </script>
 
 <template>
-  <div class="detail-view">
-    <div class="detail-header">
+  <div class="detail-view" @scroll.passive="onScroll">
+    <div class="detail-header" data-tauri-drag-region>
       <button class="back-btn" @click="router.back()">
         <span class="material-symbols-rounded">arrow_back</span>
       </button>
@@ -145,7 +150,7 @@ onMounted(load)
       </div>
       <div v-else class="track-list">
         <div
-          v-for="(track, index) in filteredTracks"
+          v-for="(track, index) in visibleTracks"
           :key="track.id"
           class="track-item"
           :class="{ active: player.currentTrack?.id === track.id }"
@@ -175,9 +180,6 @@ onMounted(load)
             <div class="track-meta">{{ track.album }}</div>
           </div>
           <div class="track-duration">{{ formatDuration(track.durationMs) }}</div>
-          <button class="track-more" @click.stop="trackMenuRef?.open($event, track)">
-            <span class="material-symbols-rounded">more_vert</span>
-          </button>
         </div>
       </div>
     </template>
@@ -230,7 +232,7 @@ onMounted(load)
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--fs-13);
   color: var(--md-on-surface-variant);
   margin-bottom: 16px;
 
@@ -251,7 +253,7 @@ onMounted(load)
   height: 40px;
   padding: 0 20px;
   border-radius: var(--radius-full);
-  font-size: 14px;
+  font-size: var(--fs-14);
   font-weight: 500;
   transition:
     background var(--duration-short) var(--easing-standard, ease),
@@ -284,7 +286,7 @@ onMounted(load)
   color: var(--md-on-surface-variant);
 
   .material-symbols-rounded { font-size: 44px; opacity: 0.4; }
-  p { font-size: 14px; opacity: 0.7; }
+  p { font-size: var(--fs-14); opacity: 0.7; }
 }
 
 .spinning { animation: artist-spin 1s linear infinite; }

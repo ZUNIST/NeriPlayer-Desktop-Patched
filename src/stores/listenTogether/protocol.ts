@@ -10,7 +10,20 @@ export const LtChannels = {
   BILIBILI: 'bilibili',
   YOUTUBE_MUSIC: 'youtubeMusic',
   LOCAL: 'local',
+  // 自建服务器：只有局域网房间会用到，云端房间不收
+  SUBSONIC: 'subsonic',
+  // 模组音源的歌：别人没有装同一个模组就放不了，不进房间
+  MOD: 'mod',
 } as const
+
+/** 云端房间的其他成员放不了的来源：本地文件、自建服务器、模组，以及 Android 没有的 QQ 音乐 */
+const UNSHAREABLE_CHANNELS: ReadonlySet<string> = new Set([
+  LtChannels.QQ_MUSIC, LtChannels.LOCAL, LtChannels.SUBSONIC, LtChannels.MOD,
+])
+
+export function isShareableChannel(channelId: string): boolean {
+  return !UNSHAREABLE_CHANNELS.has(channelId)
+}
 
 /** ExoPlayer-aligned repeat integers used on the wire */
 export const LtRepeatMode = {
@@ -278,8 +291,9 @@ export function isValidLtNickname(nickname: string): boolean {
   return NICKNAME_REGEX.test(nickname.trim())
 }
 
-// 不匹配更长单词中间的片段；调试版客户端生成 neriplayer-debug:// 邀请（对齐 Android ListenTogetherInviteParser）
-const INVITE_REGEX = /(?<![a-z0-9+.-])neriplayer(?:-debug)?:\/\/listen-together\/join\?[^\s]+/i
+// 不匹配更长单词中间的片段；调试版客户端生成 neriplayer-debug:// 邀请（对齐 Android ListenTogetherInviteParser）。
+// 不能写成后行断言：Safari 16.4 / WebKitGTK 2.40 之前不支持，模块加载时就抛错，整个主窗口起不来
+const INVITE_REGEX = /(?:^|[^a-z0-9+.-])(neriplayer(?:-debug)?:\/\/listen-together\/join\?[^\s]+)/i
 
 export interface LtInvite {
   roomId: string
@@ -295,9 +309,9 @@ export interface LtInvite {
 
 /** 从任意文本里解析邀请链接；参数顺序无关。没有密钥的邀请服务端会拒绝，直接视为无效 */
 export function parseLtInvite(text: string | null | undefined): LtInvite | null {
-  const match = text?.match(INVITE_REGEX)
-  if (!match) return null
-  const params = new URLSearchParams(match[0].slice(match[0].indexOf('?') + 1))
+  const link = text?.match(INVITE_REGEX)?.[1]
+  if (!link) return null
+  const params = new URLSearchParams(link.slice(link.indexOf('?') + 1))
   const roomId = normalizeLtRoomId(params.get('roomId') ?? '')
   if (!isValidLtRoomId(roomId)) return null
   const joinSecret = normalizeLtJoinSecret(params.get('secret'))
@@ -310,7 +324,7 @@ export function parseLtInvite(text: string | null | undefined): LtInvite | null 
     joinSecret,
     baseUrl: baseUrl ?? undefined,
     ...(isValidLtNickname(inviter) ? { inviter } : {}),
-    link: match[0],
+    link,
     hasInvalidBaseUrl: !!rawBaseUrl && !baseUrl,
   }
 }

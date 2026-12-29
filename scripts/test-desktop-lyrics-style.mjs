@@ -124,7 +124,7 @@ async function karaokeRuntime(line, boxWidth, padding, align = 'center', options
   const scope = vue.effectScope()
   const actual = scope.run(() => new Function(...Object.keys(dependencies), `${compiled}\nreturn { container, fit, base, outline, fill, measure, update }`)(...Object.values(dependencies)))
   const classes = new Set()
-  actual.container.value = { clientWidth: boxWidth, classList: { toggle(name, enabled) { enabled ? classes.add(name) : classes.delete(name) } } }
+  actual.container.value = { clientWidth: boxWidth, classList: { toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name) } } }
   actual.fit.value = { style: {} }
   actual.base.value = { offsetWidth: 600, children: [], style: {} }
   actual.outline.value = { style: {} }
@@ -220,13 +220,15 @@ const stageCompiled = ts.transpileModule(stageStatements, {
 const stageDependencies = {
   computed: vue.computed, ref: vue.ref, watch: vue.watch, nextTick: vue.nextTick,
   defineProps: () => ({ lines: [], firstIndex: 0, style: defaults, clock: () => 0 }),
+  withDefaults: (props, fallback) => ({ ...fallback, ...props }),
   provide() {}, onMounted() {}, onBeforeUnmount() {},
   KARAOKE_REGISTRY: Symbol(), KARAOKE_WAKE: Symbol(),
   desktopLyricsCssVars: style.desktopLyricsCssVars, activeLineIndex: timeline.activeLineIndex, lineEndMs: timeline.lineEndMs,
 }
 const stageScope = vue.effectScope()
 try {
-  const stage = stageScope.run(() => new Function(...Object.keys(stageDependencies), `${stageCompiled}\nreturn { container, content, fitHeight }`)(...Object.values(stageDependencies)))
+  const stage = stageScope.run(() => new Function(...Object.keys(stageDependencies), `${stageCompiled}\nreturn { container, content, fitHeight, props }`)(...Object.values(stageDependencies)))
+  assert.equal(stage.props.playing, true, '设置页的预览不传播放状态，按播放中处理，否则逐字动画停住')
   stage.container.value = { clientHeight: 60 }
   stage.content.value = { offsetHeight: 300, style: {} }
   stage.fitHeight()

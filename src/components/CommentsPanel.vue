@@ -13,13 +13,7 @@ import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
 import ContextMenu from '@/components/ui/ContextMenu.vue'
 
 /// 评论（对齐 Android CommentSheet）：网易云歌曲评论与 B 站视频评论，YouTube / 本地没有评论入口
-const props = defineProps<{
-  open: boolean
-  track: TrackInfo | null
-  albumId?: number | null
-  /** 覆盖模式：贴在播放页歌词区上，不挤压布局、不铺全屏遮罩 */
-  overlay?: boolean
-}>()
+const props = defineProps<{ open: boolean; track: TrackInfo | null }>()
 const emit = defineEmits<{ 'update:open': [open: boolean] }>()
 const { t, locale } = useI18n()
 const auth = useAuthStore()
@@ -86,11 +80,7 @@ const PAGE_SIZE = 20
 /** 各平台单条评论长度上限（对齐 Android commentLengthLimit） */
 const LENGTH_LIMIT: Record<CommentTarget['platform'], number> = { netease: 140, bilibili: 1000 }
 
-// 专辑评论走 netease 平台的 "album:<id>" target，后端按 R_AL_0 前缀取数
-const target = computed<CommentTarget | null>(() => {
-  if (props.albumId) return { platform: 'netease', target: `album:${props.albumId}` }
-  return resolveCommentTarget(props.track)
-})
+const target = computed(() => resolveCommentTarget(props.track))
 const sorts = computed<CommentSort[]>(() => target.value?.platform === 'netease' ? ['hot', 'newest', 'recommended'] : ['hot', 'newest'])
 const sort = ref<CommentSort>('hot')
 /** 切换排序时新结果出来前保留旧列表（对齐 Android pendingSort），失败可继续浏览 */
@@ -146,6 +136,8 @@ async function loadFirstPage(nextSort: CommentSort, mode: 'reset' | 'sort' | 're
   const current = target.value
   if (!current) return
   const requestId = ++requestSeq
+  // 面板关着时换歌不会作废请求：记下请求的是哪一首，重开时才不会把旧评论当成新歌的
+  const requestKey = `${targetKey()}:${nextSort}`
   failed.value = false
   loadMoreFailed.value = false
   loadingMore.value = false
@@ -170,7 +162,7 @@ async function loadFirstPage(nextSort: CommentSort, mode: 'reset' | 'sort' | 're
     hasMore.value = result.has_more
     page = 1
     cursor = result.cursor
-    loadedKey = `${targetKey()}:${nextSort}`
+    loadedKey = requestKey
     if (mode !== 'refresh') void nextTick(() => bodyEl.value?.scrollTo({ top: 0 }))
   } catch {
     if (requestId !== requestSeq) return
@@ -598,14 +590,9 @@ function enterDelay(index: number): string {
 </script>
 
 <template>
-  <Teleport :to="overlay ? '#np-comment-stage' : 'body'" :disabled="overlay">
+  <Teleport to="body">
     <Transition name="comments-sheet">
-      <div
-        v-if="open"
-        class="comments-overlay"
-        :class="{ 'comments-overlay--inline': overlay }"
-        @click.self="emit('update:open', false)"
-      >
+      <div v-if="open" class="comments-overlay" @click.self="emit('update:open', false)">
         <aside class="comments-panel" role="dialog" :aria-label="t('player.comments')">
           <header class="comments-header">
             <div class="comments-heading">
@@ -918,7 +905,8 @@ function enterDelay(index: number): string {
   z-index: 260;
   display: flex;
   justify-content: flex-end;
-  background: rgb(0 0 0 / 0.4);
+  padding: calc(var(--titlebar-height, 36px) + 6px) 10px 10px;
+  background: rgb(0 0 0 / 0.24);
 }
 
 .comments-panel {
@@ -928,79 +916,11 @@ function enterDelay(index: number): string {
   height: 100%;
   display: flex;
   flex-direction: column;
-  padding-top: var(--titlebar-height, 36px);
-  background: var(--bg-solid-container, var(--md-surface-container));
+  overflow: hidden;
+  border-radius: var(--radius-xl);
+  background: var(--clean-dialog-surface);
   color: var(--md-on-surface);
-  box-shadow: -4px 0 24px rgb(0 0 0 / 0.3);
-}
-
-/* 覆盖模式：靠右浮在歌词区上方，占 60% 宽，左侧留出歌词 */
-.comments-overlay--inline {
-  position: absolute;
-  inset: 0;
-  z-index: 30;
-  background: transparent;
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-
-  .comments-panel {
-    width: 60%;
-    max-width: none;
-    height: calc(100% - 12px);
-    margin-right: 2px;
-    padding-top: 0;
-    border-radius: 18px;
-    /* 与播放队列同一套底色：播放页同系深色玻璃，只做暗化 + 轻度磨砂。
-       blur 保持较小，底下的动态着色器才透得出来（72px 会把色彩流动平均掉）。 */
-    background: rgb(0 0 0 / 0.24);
-    backdrop-filter: blur(20px) saturate(150%);
-    border: 1px solid rgb(255 255 255 / 0.12);
-    box-shadow: none;
-    overflow: hidden;
-    /* 关键：深色底上必须显式给亮色，否则浅色主题会继承全局黑字 */
-    color: #ffffff;
-
-    /* 局部覆盖颜色变量：只影响这个面板，不污染深色主题的其他区域 */
-    --md-on-surface: #ffffff;
-    --md-on-surface-variant: rgb(255 255 255 / 0.72);
-    --md-surface: rgb(255 255 255 / 0.08);
-    --md-surface-container: rgb(255 255 255 / 0.06);
-    --md-surface-container-high: rgb(255 255 255 / 0.11);
-    --md-surface-container-highest: rgb(255 255 255 / 0.16);
-    --md-outline-variant: rgb(255 255 255 / 0.14);
-    --md-secondary-container: rgb(255 255 255 / 0.16);
-    --md-on-secondary-container: #ffffff;
-    --md-primary-container: rgb(255 255 255 / 0.18);
-    --md-on-primary-container: #ffffff;
-
-    /* 发评论区不再自成一块底色，与列表连成一体 */
-    .comments-composer {
-      background: transparent;
-      border-top: 1px solid rgb(255 255 255 / 0.12);
-    }
-
-    /* 卡片在深色玻璃上靠细边而不是填充色区分 */
-    .comment {
-      border: 1px solid rgb(255 255 255 / 0.14);
-    }
-
-    /* 主题色胶囊 / 文字按钮在暗底上对比不足，统一改白色系 */
-    .comments-pill-btn,
-    .comment-chip-btn,
-    .comment-text-btn { color: rgb(255 255 255 / 0.86); }
-  }
-}
-
-/* 覆盖模式的进场：从下往上浮，而不是从右侧滑入 */
-.comments-overlay--inline.comments-sheet-enter-from,
-.comments-overlay--inline.comments-sheet-leave-to {
-  .comments-panel { transform: translateY(24px); opacity: 0; }
-}
-
-.comments-overlay--inline.comments-sheet-enter-active .comments-panel,
-.comments-overlay--inline.comments-sheet-leave-active .comments-panel {
-  transition: transform 260ms var(--ease-emphasized-decel), opacity 200ms ease;
+  box-shadow: var(--shadow-3), 0 0 0 1px var(--hairline);
 }
 
 /* 开合都走 transition：半路关掉会从当前位置反向收回，不会闪现 */
@@ -1032,7 +952,7 @@ function enterDelay(index: number): string {
   h3 { font-size: 20px; font-weight: 600; }
 }
 
-.comments-total { font-size: 12px; color: var(--md-on-surface-variant); font-variant-numeric: tabular-nums; }
+.comments-total { font-size: var(--fs-12); color: var(--md-on-surface-variant); font-variant-numeric: tabular-nums; }
 
 .comments-icon-btn {
   width: 36px;
@@ -1051,7 +971,7 @@ function enterDelay(index: number): string {
 
 .comments-track {
   padding: 0 20px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--md-on-surface-variant);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1071,8 +991,8 @@ function enterDelay(index: number): string {
   align-items: center;
   gap: 4px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--md-outline-variant);
-  font-size: 13px;
+  border: 1px solid var(--hairline);
+  font-size: var(--fs-13);
   color: var(--md-on-surface-variant);
   transition: background var(--duration-short) var(--ease-standard), color var(--duration-short) var(--ease-standard),
     border-color var(--duration-short) var(--ease-standard);
@@ -1131,15 +1051,15 @@ function enterDelay(index: number): string {
   color: var(--md-on-surface-variant);
   text-align: center;
   > .material-symbols-rounded { font-size: 36px; opacity: 0.5; }
-  p { font-size: 13px; }
+  p { font-size: var(--fs-13); }
 }
 
 .comments-pill-btn {
   padding: 6px 18px;
-  border: 1px solid var(--md-outline-variant);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-full);
   color: var(--md-primary);
-  font-size: 13px;
+  font-size: var(--fs-13);
   &:hover { background: var(--md-surface-container-high); }
 }
 
@@ -1193,10 +1113,10 @@ function enterDelay(index: number): string {
   white-space: nowrap;
 }
 
-.comment-user { font-size: 14px; }
+.comment-user { font-size: var(--fs-14); }
 
 .comment-time {
-  font-size: 11px;
+  font-size: var(--fs-11);
   color: var(--md-on-surface-variant);
   flex-shrink: 0;
 }
@@ -1205,7 +1125,7 @@ function enterDelay(index: number): string {
   flex-shrink: 0;
   padding: 2px 6px;
   border-radius: 6px;
-  font-size: 10px;
+  font-size: var(--fs-10);
   font-weight: 600;
   background: var(--md-secondary-container);
   color: var(--md-on-secondary-container);
@@ -1213,7 +1133,7 @@ function enterDelay(index: number): string {
 
 .comment-floor {
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: var(--fs-11);
   color: var(--md-on-surface-variant);
   font-variant-numeric: tabular-nums;
 }
@@ -1225,7 +1145,7 @@ function enterDelay(index: number): string {
   user-select: text;
 }
 
-.comment-content { font-size: 14px; line-height: 1.65; }
+.comment-content { font-size: var(--fs-14); line-height: 1.65; }
 
 .comment-emote {
   display: inline-block;
@@ -1273,7 +1193,7 @@ function enterDelay(index: number): string {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   line-height: 1.5;
 }
 
@@ -1335,8 +1255,8 @@ function enterDelay(index: number): string {
   min-width: 0;
 }
 
-.reply-user { font-size: 12px; color: var(--md-primary); }
-.reply-content { font-size: 13px; line-height: 1.55; }
+.reply-user { font-size: var(--fs-12); color: var(--md-primary); }
+.reply-content { font-size: var(--fs-13); line-height: 1.55; }
 
 .reply-actions {
   display: flex;
@@ -1352,7 +1272,7 @@ function enterDelay(index: number): string {
   &:empty { display: none; }
 }
 
-.replies-empty { font-size: 12px; color: var(--md-on-surface-variant); }
+.replies-empty { font-size: var(--fs-12); color: var(--md-on-surface-variant); }
 
 .comment-actions {
   display: flex;
@@ -1369,7 +1289,7 @@ function enterDelay(index: number): string {
   align-items: center;
   gap: 4px;
   border-radius: var(--radius-full);
-  font-size: 12px;
+  font-size: var(--fs-12);
   font-weight: 600;
   background: var(--md-surface-container-highest);
   transition: background 160ms var(--ease-standard), color 160ms var(--ease-standard), opacity 160ms var(--ease-standard);
@@ -1399,7 +1319,7 @@ function enterDelay(index: number): string {
     min-width: 44px;
     padding: 0 8px;
     background: transparent;
-    .material-symbols-rounded { font-size: 15px; }
+    .material-symbols-rounded { font-size: var(--fs-15); }
     &.liked { background: var(--md-primary-container); }
   }
   .comment-like-count:empty { display: none; }
@@ -1408,7 +1328,7 @@ function enterDelay(index: number): string {
 .comment-text-btn {
   padding: 2px 8px;
   border-radius: var(--radius-full);
-  font-size: 12px;
+  font-size: var(--fs-12);
   font-weight: 600;
   color: var(--md-primary);
   &:hover:not(:disabled) { background: color-mix(in srgb, var(--md-primary) 10%, transparent); }
@@ -1426,7 +1346,7 @@ function enterDelay(index: number): string {
 .comments-end {
   padding: 16px 0 4px;
   text-align: center;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--md-on-surface-variant);
 }
 
@@ -1436,7 +1356,7 @@ function enterDelay(index: number): string {
   flex-direction: column;
   gap: 6px;
   padding: 10px 14px 14px;
-  border-top: 1px solid var(--md-outline-variant);
+  border-top: 1px solid var(--hairline);
   background: var(--bg-solid-container, var(--md-surface-container));
 }
 
@@ -1445,7 +1365,7 @@ function enterDelay(index: number): string {
   align-items: center;
   gap: 6px;
   padding-left: 6px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--md-primary);
   > .material-symbols-rounded { font-size: 16px; }
 }
@@ -1465,7 +1385,7 @@ function enterDelay(index: number): string {
   gap: 8px;
   padding: 6px 6px 6px 16px;
   border-radius: 22px;
-  border: 1px solid var(--md-outline-variant);
+  border: 1px solid var(--hairline);
   background: var(--md-surface-container-high);
   transition: border-color 160ms var(--ease-standard), box-shadow 160ms var(--ease-standard);
   &:focus-within {
@@ -1493,14 +1413,14 @@ function enterDelay(index: number): string {
   background: transparent;
   color: var(--md-on-surface);
   font: inherit;
-  font-size: 14px;
+  font-size: var(--fs-14);
   line-height: 22px;
   &::placeholder { color: var(--md-on-surface-variant); }
 }
 
 .composer-count {
   align-self: center;
-  font-size: 11px;
+  font-size: var(--fs-11);
   color: var(--md-on-surface-variant);
   font-variant-numeric: tabular-nums;
   &.error { color: var(--md-error); font-weight: 600; }
@@ -1527,7 +1447,7 @@ function enterDelay(index: number): string {
 
 .composer-status {
   padding-left: 8px;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--md-primary);
   &.error { color: var(--md-error); }
 }
@@ -1551,7 +1471,7 @@ function enterDelay(index: number): string {
 
 .lightbox-close { top: calc(var(--titlebar-height, 36px) + 8px); right: 12px; }
 .lightbox-nav { top: 50%; transform: translateY(-50%); &.prev { left: 8px; } &.next { right: 8px; } }
-.lightbox-index { position: absolute; bottom: 18px; font-size: 12px; color: rgb(255 255 255 / 0.8); font-variant-numeric: tabular-nums; }
+.lightbox-index { position: absolute; bottom: 18px; font-size: var(--fs-12); color: rgb(255 255 255 / 0.8); font-variant-numeric: tabular-nums; }
 
 .lightbox-image {
   max-width: 100%;

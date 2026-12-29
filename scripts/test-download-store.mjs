@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import * as vue from 'vue'
 import * as pinia from 'pinia'
 import ts from 'typescript'
+import { loadServerModules } from './server-module-loader.mjs'
 
 let sequence = 0
 async function load(source, dependencies = {}) {
@@ -39,7 +40,7 @@ const root = new URL('../src/', import.meta.url)
 const source = await readFile(new URL('stores/download.ts', root), 'utf8')
 const queue = await load(await readFile(new URL('modules/download/downloadQueue.ts', root), 'utf8'))
 const cancellation = await load(await readFile(new URL('modules/download/downloadCancellation.ts', root), 'utf8'))
-const trackCover = await load(await readFile(new URL('utils/trackCover.ts', root), 'utf8'))
+const trackCover = await load(await readFile(new URL('utils/trackCover.ts', root), 'utf8'), loadServerModules())
 const deferred = () => {
   let resolve, reject
   const promise = new Promise((yes, no) => { resolve = yes; reject = no })
@@ -90,12 +91,19 @@ async function runtime(options = {}) {
         if (options.release) await options.release.promise
         return operation()
       },
+      audioFileOperationFinished: async () => {},
       handleDownloadedFileRemoved: (trackId, path) => invoked.push({ command: 'fileRemoved', args: { trackId, path } }),
     }) },
     './toast': { useToastStore: () => Object.fromEntries(['show', 'error', 'success'].map(method => [method, (...args) => messages.push({ method, args })])) },
     '@/i18n': { default: { global: { t: (key, params) => params ? `${key}:${JSON.stringify(params)}` : key } } },
     '@/utils/logger': { createLogger: () => ({ error() {}, warn() {} }) },
+    '@/modules/persistence/pageWork': { runPageWork: work => work() },
+    // 没有装模组
+    '@/modules/mods/app/labels': { originalOf: track => track },
+    './mods/app/gates': { mayDownload: async () => true, downloadTags: async track => track, reportDownloaded() {} },
+    '@/modules/playback/playbackFailure': { modFailureText: () => null, PlaybackFailure: class PlaybackFailure extends Error {} },
     '@/utils/trackCover': trackCover,
+    ...loadServerModules(),
     '@/modules/playback/playbackSource': { resolveDownloadSource: async (item, quality) => {
       resolved.push({ item, quality })
       return options.resolve ? options.resolve(item) : stream

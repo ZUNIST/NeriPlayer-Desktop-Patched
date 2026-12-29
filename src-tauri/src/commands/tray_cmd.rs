@@ -8,8 +8,13 @@
 //! 托盘与菜单句柄的方法会派发到主线程并等待执行完，调用时一律不持有 TRAY 锁，
 //! 否则主线程同时处理托盘事件时会互相等待
 
+#[cfg(target_os = "linux")]
+mod host;
+pub mod lightweight;
+pub mod page_visibility;
+pub mod quit;
+
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -21,8 +26,10 @@ use tauri::{
     WebviewWindowBuilder, WindowEvent, Wry,
 };
 
-use crate::error::{AppError, AppResult};
+pub use self::quit::request_quit;
+use crate::taskbar_thumbbar::{self, ThumbbarState};
 use crate::webview_args::MainBrowserArgs;
+use neri_common::error::{AppError, AppResult};
 
 pub const POPUP_LABEL: &str = "tray-popup";
 const TRAY_ID: &str = "main-tray";
@@ -37,8 +44,6 @@ const POPUP_TEXT_SCALE_RANGE: (f64, f64) = (1.0, 3.0);
 const POPUP_CONTENT_HEIGHT_RANGE: (f64, f64) = (120.0, 640.0);
 /// 面板开着时再点托盘图标：失焦隐藏先于点击事件到达，这段时间内的点击不再重新打开
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
-/// 主窗口没在这段时间内落盘完成就直接退出，避免页面卡死时退不掉
-const QUIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 const TOOLTIP_MAX_CHARS: usize = 100;
 const MENU_TRACK_MAX_CHARS: usize = 40;
 const MENU_BAR_LYRIC_MAX_CHARS: usize = 25;
@@ -46,16 +51,13 @@ const MAX_COVER_URL_BYTES: usize = 1_000_000;
 
 const STATE_EVENT: &str = "tray-popup:state";
 const SHOWN_EVENT: &str = "tray-popup:shown";
+const VOLUME_EVENT: &str = "media:volume-changed";
 const OPEN_NOW_PLAYING_EVENT: &str = "tray:open-now-playing";
 const TOGGLE_DESKTOP_LYRICS_EVENT: &str = "tray:toggle-desktop-lyrics";
 #[cfg(target_os = "macos")]
 const TOGGLE_MENU_BAR_LYRICS_EVENT: &str = "tray:toggle-menu-bar-lyrics";
-const QUIT_EVENT: &str = "tray:quit";
 
 static TRAY: Mutex<Option<TrayRuntime>> = Mutex::new(None);
-static QUITTING: AtomicBool = AtomicBool::new(false);
-/// 主窗口是否被收进托盘（WebView2 页面已设为不可见，重新显示时要恢复）
-static MAIN_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +67,14 @@ pub struct TrayTrack {
     pub artist: String,
     #[serde(default)]
     pub cover_url: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleTrack {
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -87,6 +97,10 @@ pub struct TraySnapshot {
     pub texts: HashMap<String, String>,
     #[serde(default)]
     pub track: Option<TrayTrack>,
+    /// 当前曲目，不看有没有播放会话，只用于主窗口标题：网络曲目加载途中暂停会清掉播放会话、
+    /// 托盘随之不显示曲目，但窗口标题应保留歌名
+    #[serde(default)]
+    pub current_track: Option<TitleTrack>,
     #[serde(default)]
     pub theme: TrayTheme,
     #[serde(default)]
@@ -155,7 +169,10 @@ struct PopupMetrics {
 
 impl Default for PopupMetrics {
     fn default() -> Self {
-        Self { text_scale: 1.0, content_height: POPUP_HEIGHT }
+        Self {
+            text_scale: 1.0,
+            content_height: POPUP_HEIGHT,
+        }
     }
 }
 
@@ -163,27 +180,36 @@ impl PopupMetrics {
     /// physical_width、monitor_scale 取测量时面板窗口自身的值
     fn measured(layout: TrayPopupLayout, physical_width: f64, monitor_scale: f64) -> Self {
         let fallback = Self::default();
-        let text_scale = if layout.css_width.is_finite() && layout.css_width > 0.0 && monitor_scale > 0.0 {
-            physical_width / layout.css_width / monitor_scale
-        } else {
-            fallback.text_scale
-        };
+        let text_scale =
+            if layout.css_width.is_finite() && layout.css_width > 0.0 && monitor_scale > 0.0 {
+                physical_width / layout.css_width / monitor_scale
+            } else {
+                fallback.text_scale
+            };
         let text_scale = if text_scale.is_finite() {
             text_scale.clamp(POPUP_TEXT_SCALE_RANGE.0, POPUP_TEXT_SCALE_RANGE.1)
         } else {
             fallback.text_scale
         };
         let content_height = if layout.content_height.is_finite() {
-            layout.content_height.clamp(POPUP_CONTENT_HEIGHT_RANGE.0, POPUP_CONTENT_HEIGHT_RANGE.1)
+            layout
+                .content_height
+                .clamp(POPUP_CONTENT_HEIGHT_RANGE.0, POPUP_CONTENT_HEIGHT_RANGE.1)
         } else {
             fallback.content_height
         };
-        Self { text_scale, content_height }
+        Self {
+            text_scale,
+            content_height,
+        }
     }
 
     fn physical_size(self, monitor_scale: f64) -> (i32, i32) {
         let zoom = monitor_scale.max(0.1) * self.text_scale;
-        ((POPUP_WIDTH * zoom).round() as i32, (self.content_height * zoom).round() as i32)
+        (
+            (POPUP_WIDTH * zoom).round() as i32,
+            (self.content_height * zoom).round() as i32,
+        )
     }
 }
 
@@ -203,6 +229,7 @@ struct TrayRuntime {
     sent_state: Option<TrayPopupState>,
     sent_labels: Option<MenuLabels>,
     sent_tooltip: Option<String>,
+    sent_thumbbar: Option<ThumbbarState>,
     #[cfg(any(target_os = "macos", test))]
     sent_menu_bar_title: Option<String>,
 }
@@ -251,6 +278,27 @@ impl TrayRuntime {
             show_menu_bar_lyrics: self.snapshot.show_menu_bar_lyrics,
             quit: self.text("quit", "退出 NeriPlayer"),
         }
+    }
+
+    /// 任务栏缩略图按钮：与托盘菜单同一套文案和播放状态
+    fn thumbbar_state(&self) -> ThumbbarState {
+        let labels = self.menu_labels();
+        ThumbbarState {
+            has_track: labels.has_track,
+            is_playing: self.is_playing,
+            previous: labels.previous,
+            toggle: labels.toggle,
+            next: labels.next,
+        }
+    }
+
+    fn take_thumbbar_update(&mut self) -> Option<ThumbbarState> {
+        let state = self.thumbbar_state();
+        if self.sent_thumbbar.as_ref() == Some(&state) {
+            return None;
+        }
+        self.sent_thumbbar = Some(state.clone());
+        Some(state)
     }
 
     fn tooltip(&self) -> String {
@@ -314,8 +362,14 @@ fn sanitize(snapshot: &mut TraySnapshot) {
             track.cover_url.clear();
         }
     }
+    if let Some(track) = snapshot.current_track.as_mut() {
+        track.title = truncate_chars(track.title.trim(), 200);
+        track.artist = truncate_chars(track.artist.trim(), 200);
+    }
     if snapshot.show_menu_bar_lyrics && snapshot.track.is_some() {
-        let text: String = snapshot.menu_bar_lyric.chars()
+        let text: String = snapshot
+            .menu_bar_lyric
+            .chars()
             .filter(|character| !character.is_control() || character.is_whitespace())
             .collect();
         snapshot.menu_bar_lyric = truncate_chars(
@@ -350,53 +404,54 @@ fn popup_origin(anchor: (i32, i32), size: (i32, i32), area: (i32, i32, i32, i32)
     )
 }
 
-/// 托盘收起主窗口时告诉 WebView2 页面不可见（同最小化）：否则看不见的页面仍按满帧率跑动画
-fn set_page_visible(window: &WebviewWindow, visible: bool) {
-    #[cfg(windows)]
-    {
-        let result = window.with_webview(move |webview| {
-            // SAFETY: with_webview 的回调在 UI 线程上执行，控制器在窗口存活期间有效
-            if let Err(error) = unsafe { webview.controller().SetIsVisible(visible) } {
-                log::warn!(target: "tray", "WebView2 visibility not set to {visible}: {error}");
-            }
-        });
-        if let Err(error) = result {
-            log::warn!(target: "tray", "could not reach the webview to set visibility: {error}");
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = (window, visible);
-}
-
 pub fn show_main_window(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return };
-    if MAIN_HIDDEN.swap(false, Ordering::AcqRel) {
-        set_page_visible(&window, true);
+    if lightweight::request(app, lightweight::Request::Show) {
+        return;
     }
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    page_visibility::reveal(&window);
+    // 渲染进程崩溃且自动重新加载用完时页面是空白的：用户从托盘、启动器再打开时重新加载
+    crate::startup::webview_failure::revive_if_dead(&window);
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
+    notify_shown(app);
+}
+
+/// 告诉页面窗口已显示，轻量模式据此取消释放
+fn notify_shown(app: &AppHandle) {
+    let _ = app.emit_to("main", "tray:shown", ());
 }
 
 /// 关闭主窗口 = 收进托盘，播放继续
 pub fn hide_main_window(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return };
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
     if !window.is_visible().unwrap_or(false) {
         return;
     }
     let _ = window.hide();
-    if !MAIN_HIDDEN.swap(true, Ordering::AcqRel) {
-        set_page_visible(&window, false);
+    page_visibility::enter_tray(&window);
+}
+
+/// 开机自启留在托盘：主窗口从没显示过，直接按收进托盘处理，看不见的页面不再按满帧率渲染
+pub fn keep_main_window_in_tray(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        page_visibility::enter_tray(&window);
     }
 }
 
 /// 主窗口被其他途径（前端 show、系统切换）重新显示并获得焦点时，补上恢复页面渲染
 pub fn main_window_focused(app: &AppHandle) {
-    if !MAIN_HIDDEN.swap(false, Ordering::AcqRel) {
+    let Some(window) = app.get_webview_window("main") else {
         return;
-    }
-    if let Some(window) = app.get_webview_window("main") {
-        set_page_visible(&window, true);
+    };
+    if page_visibility::in_tray() && window.is_visible().unwrap_or(false) {
+        page_visibility::reveal(&window);
+        notify_shown(app);
     }
 }
 
@@ -445,7 +500,78 @@ fn build_native_menu(app: &AppHandle) -> tauri::Result<(Menu<Wry>, NativeMenu)> 
     Ok((menu, items))
 }
 
-pub fn setup(app: &tauri::App) -> tauri::Result<()> {
+/// 托盘对象是否建好。登录时桌面面板可能还没起来，开机自启只看这一项
+pub fn is_created() -> bool {
+    TRAY.lock().is_some()
+}
+
+/// 托盘图标此刻有没有地方显示；没有时关闭主窗口要直接退出，否则窗口收起后再也找不回来
+pub fn is_available() -> bool {
+    is_created() && host_present()
+}
+
+#[cfg(target_os = "linux")]
+fn host_present() -> bool {
+    host::present()
+}
+
+/// Windows 与 macOS 的托盘由系统提供，一直都在
+#[cfg(not(target_os = "linux"))]
+fn host_present() -> bool {
+    true
+}
+
+/// libappindicator-sys 依次尝试打开的库，顺序与它一致；后两个无版本号的名字来自它的 backcompat 特性（tray-icon 开启）
+#[cfg(any(target_os = "linux", test))]
+const APPINDICATOR_LIBRARIES: [&str; 4] = [
+    "libayatana-appindicator3.so.1",
+    "libappindicator3.so.1",
+    "libayatana-appindicator3.so",
+    "libappindicator3.so",
+];
+
+/// 按 libappindicator-sys 的顺序逐个尝试，返回第一个打开成功的库名；全部失败时列出每个库的原因
+#[cfg(any(target_os = "linux", test))]
+fn find_appindicator(
+    mut open: impl FnMut(&str) -> Result<(), String>,
+) -> Result<&'static str, String> {
+    let mut failures = Vec::with_capacity(APPINDICATOR_LIBRARIES.len());
+    for name in APPINDICATOR_LIBRARIES {
+        match open(name) {
+            Ok(()) => return Ok(name),
+            Err(reason) => failures.push(format!("{name}: {reason}")),
+        }
+    }
+    Err(format!(
+        "no AppIndicator library could be loaded ({})",
+        failures.join("; ")
+    ))
+}
+
+/// Linux 托盘图标靠 libappindicator-sys 在运行时 dlopen AppIndicator 库，它打不开时直接 panic，
+/// 上层拿不到错误，应用启动即退出（#129：系统里没装这个库，或 AppImage 内置的旧 GLib
+/// 满足不了系统库的符号）。建托盘前先按同样的方式打开一遍，打不开就当作没有托盘
+#[cfg(target_os = "linux")]
+fn ensure_appindicator_loadable() -> Result<(), String> {
+    let name = find_appindicator(|name| {
+        // 与 libappindicator-sys 用同一版 libloading（RTLD_LAZY | RTLD_LOCAL），探测结果才与它随后的加载一致
+        let library =
+            unsafe { libloading::Library::new(name) }.map_err(|error| error.to_string())?;
+        // 不卸载：libappindicator-sys 随后打开同名库时直接复用这次加载的结果
+        std::mem::forget(library);
+        Ok(())
+    })?;
+    log::info!(target: "tray", "AppIndicator library loaded: {name}");
+    Ok(())
+}
+
+pub fn setup(app: &tauri::App) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    ensure_appindicator_loadable()?;
+    build(app).map_err(|error| error.to_string())
+}
+
+fn build(app: &tauri::App) -> tauri::Result<()> {
     let handle = app.handle().clone();
     let native = if USE_POPUP {
         None
@@ -483,9 +609,26 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+/// 换成所选的应用图标；macOS 菜单栏用的是单色模板图，不跟着换
+#[cfg(not(target_os = "macos"))]
+pub fn set_icon(app: &AppHandle, icon: Option<tauri::image::Image<'_>>) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+    if let Err(error) = tray.set_icon(icon) {
+        log::warn!(target: "tray", "tray icon not changed: {error}");
+    }
+}
+
 fn handle_icon_event(app: &AppHandle, event: TrayIconEvent) {
     // 光标移到图标上就预建面板：WebView 创建、页面加载要几百毫秒，等到右键再建会明显迟滞
-    if USE_POPUP && matches!(event, TrayIconEvent::Enter { .. } | TrayIconEvent::Move { .. }) {
+    if USE_POPUP
+        && !lightweight::active()
+        && matches!(
+            event,
+            TrayIconEvent::Enter { .. } | TrayIconEvent::Move { .. }
+        )
+    {
         ensure_popup(app);
         return;
     }
@@ -508,51 +651,50 @@ fn handle_icon_event(app: &AppHandle, event: TrayIconEvent) {
     }
 }
 
-/// 托盘菜单、面板共用的动作分发
-fn handle_action(app: &AppHandle, action: &str) {
-    match action {
-        "previous" => {
-            let _ = app.emit_to("main", "media:previous", ());
-        }
-        "toggle" => {
-            let _ = app.emit_to("main", "media:toggle", ());
-        }
-        "next" => {
-            let _ = app.emit_to("main", "media:next", ());
-        }
-        "now-playing" => {
-            show_main_window(app);
-            let _ = app.emit_to("main", OPEN_NOW_PLAYING_EVENT, ());
-        }
-        "show-main" => show_main_window(app),
-        "desktop-lyrics" => {
-            let _ = app.emit_to("main", TOGGLE_DESKTOP_LYRICS_EVENT, ());
-        }
-        #[cfg(target_os = "macos")]
-        "menu-bar-lyrics" => {
-            let _ = app.emit_to("main", TOGGLE_MENU_BAR_LYRICS_EVENT, ());
-        }
-        "quit" => request_quit(app),
-        _ => log::warn!(target: "tray", "unknown tray action: {action}"),
+pub fn send_main_event(app: &AppHandle, name: &'static str, payload: serde_json::Value) {
+    if lightweight::request(app, lightweight::Request::Event(name, &payload)) {
+        return;
+    }
+    emit_to_main(app, name, payload);
+}
+
+/// 桌面环境改了音量：引擎已经生效，这里让页面的滑块和设置跟上
+pub fn volume_changed(app: &AppHandle, volume: f64) {
+    if lightweight::request(app, lightweight::Request::Volume(volume)) {
+        return;
+    }
+    let (name, payload) = volume_event(volume);
+    emit_to_main(app, name, payload);
+}
+
+fn volume_event(volume: f64) -> (&'static str, serde_json::Value) {
+    (VOLUME_EVENT, serde_json::json!({ "volume": volume }))
+}
+
+fn emit_to_main(app: &AppHandle, name: &'static str, payload: serde_json::Value) {
+    if let Err(error) = app.emit_to("main", name, payload) {
+        log::warn!(target: "tray", "could not deliver {name}: {error}");
     }
 }
 
-/// 退出前让主窗口把播放状态、统计落盘，主窗口完成后调用 quit_app；超时则直接退出
-pub fn request_quit(app: &AppHandle) {
-    if QUITTING.swap(true, Ordering::AcqRel) {
-        return;
+/// 托盘菜单、面板共用的动作分发
+fn handle_action(app: &AppHandle, action: &str) {
+    use serde_json::Value::Null;
+    match action {
+        "previous" => send_main_event(app, "media:previous", Null),
+        "toggle" => send_main_event(app, "media:toggle", Null),
+        "next" => send_main_event(app, "media:next", Null),
+        "now-playing" => {
+            show_main_window(app);
+            send_main_event(app, OPEN_NOW_PLAYING_EVENT, Null);
+        }
+        "show-main" => show_main_window(app),
+        "desktop-lyrics" => send_main_event(app, TOGGLE_DESKTOP_LYRICS_EVENT, Null),
+        #[cfg(target_os = "macos")]
+        "menu-bar-lyrics" => send_main_event(app, TOGGLE_MENU_BAR_LYRICS_EVENT, Null),
+        "quit" => request_quit(app),
+        _ => log::warn!(target: "tray", "unknown tray action: {action}"),
     }
-    hide_popup(app);
-    if app.get_webview_window("main").is_none() || app.emit_to("main", QUIT_EVENT, ()).is_err() {
-        app.exit(0);
-        return;
-    }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(QUIT_FLUSH_TIMEOUT);
-        log::warn!(target: "tray", "main window did not finish flushing in time, exiting anyway");
-        app.exit(0);
-    });
 }
 
 fn hide_popup(app: &AppHandle) {
@@ -560,27 +702,67 @@ fn hide_popup(app: &AppHandle) {
         // 页面未就绪时也取消待弹出的请求，避免恢复主窗口后面板才弹出
         runtime.popup_anchor = None;
     }
-    let Some(window) = app.get_webview_window(POPUP_LABEL) else { return };
+    let Some(window) = app.get_webview_window(POPUP_LABEL) else {
+        return;
+    };
     if window.is_visible().unwrap_or(false) {
         let _ = window.hide();
         if let Some(runtime) = TRAY.lock().as_mut() {
             runtime.popup_hidden_at = Some(Instant::now());
         }
     }
+    release_hidden_popup(app);
+}
+
+fn release_hidden_popup(app: &AppHandle) {
+    if !USE_POPUP || !lightweight::active() {
+        return;
+    }
+    let Some(window) = app.get_webview_window(POPUP_LABEL) else {
+        return;
+    };
+    let pending_open = TRAY
+        .lock()
+        .as_ref()
+        .is_some_and(|runtime| runtime.popup_anchor.is_some());
+    if !pending_open && !window.is_visible().unwrap_or(true) {
+        let _ = window.destroy();
+    }
+}
+
+/// 面板的 WebView 没了：关掉这个空壳，下次右键托盘时重建
+#[cfg(windows)]
+pub fn discard_popup(app: &AppHandle, label: &str) {
+    if label != POPUP_LABEL {
+        return;
+    }
+    let Some(window) = app.get_webview_window(POPUP_LABEL) else {
+        return;
+    };
+    // 这里在 WebView 自己的事件回调里，等它返回再销毁
+    tauri::async_runtime::spawn(async move {
+        let _ = window.destroy();
+    });
 }
 
 fn toggle_popup(app: &AppHandle, anchor: PhysicalPosition<f64>) {
     let window = app.get_webview_window(POPUP_LABEL);
     let (ready, just_hidden) = {
         let mut guard = TRAY.lock();
-        let Some(runtime) = guard.as_mut() else { return };
+        let Some(runtime) = guard.as_mut() else {
+            return;
+        };
+        let just_hidden = runtime
+            .popup_hidden_at
+            .is_some_and(|at| at.elapsed() < REOPEN_GUARD);
+        // 轻量模式下失焦隐藏会顺带销毁面板；这次点击本意是关掉它，不再新建
+        if window.is_none() && just_hidden {
+            return;
+        }
         if window.is_none() || !runtime.popup_ready {
             // 页面就绪后在最后一次右键的位置弹出
             runtime.popup_anchor = Some(anchor);
         }
-        let just_hidden = runtime
-            .popup_hidden_at
-            .is_some_and(|at| at.elapsed() < REOPEN_GUARD);
         (runtime.popup_ready, just_hidden)
     };
     let Some(window) = window.filter(|_| ready) else {
@@ -632,7 +814,9 @@ fn show_popup(app: &AppHandle, window: &WebviewWindow, anchor: PhysicalPosition<
 fn disable_window_transitions(window: &WebviewWindow) {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED,
+        };
         let Ok(hwnd) = window.hwnd() else { return };
         let disabled: i32 = 1;
         // SAFETY: hwnd 属于刚建好的窗口，属性值指向栈上的 BOOL，长度与之一致
@@ -656,7 +840,9 @@ fn disable_window_transitions(window: &WebviewWindow) {
 fn ensure_popup(app: &AppHandle) {
     {
         let mut guard = TRAY.lock();
-        let Some(runtime) = guard.as_mut() else { return };
+        let Some(runtime) = guard.as_mut() else {
+            return;
+        };
         if runtime.popup_creating || runtime.popup_ready {
             return;
         }
@@ -703,6 +889,8 @@ fn ensure_popup(app: &AppHandle) {
             }
         };
         disable_window_transitions(&window);
+        #[cfg(windows)]
+        crate::startup::webview_watch::install(&app, &window);
         let event_app = app.clone();
         window.on_window_event(move |event| match event {
             WindowEvent::Focused(false) => hide_popup(&event_app),
@@ -723,7 +911,9 @@ fn ensure_popup(app: &AppHandle) {
 fn push_state(app: &AppHandle, force: bool) {
     let state = {
         let mut guard = TRAY.lock();
-        let Some(runtime) = guard.as_mut() else { return };
+        let Some(runtime) = guard.as_mut() else {
+            return;
+        };
         let state = runtime.popup_state();
         if !force && runtime.sent_state.as_ref() == Some(&state) {
             return;
@@ -739,9 +929,11 @@ fn push_state(app: &AppHandle, force: bool) {
 /// 状态变化后同步面板、原生菜单与托盘提示
 fn refresh(app: &AppHandle) {
     push_state(app, false);
-    let (menu, labels, tooltip) = {
+    let (menu, labels, tooltip, thumbbar) = {
         let mut guard = TRAY.lock();
-        let Some(runtime) = guard.as_mut() else { return };
+        let Some(runtime) = guard.as_mut() else {
+            return;
+        };
         let labels = runtime.menu.as_ref().map(|_| runtime.menu_labels());
         let labels = labels.filter(|labels| runtime.sent_labels.as_ref() != Some(labels));
         if let Some(labels) = labels.as_ref() {
@@ -752,8 +944,12 @@ fn refresh(app: &AppHandle) {
         if let Some(tooltip) = tooltip.as_ref() {
             runtime.sent_tooltip = Some(tooltip.clone());
         }
-        (runtime.menu.clone(), labels, tooltip)
+        let thumbbar = runtime.take_thumbbar_update();
+        (runtime.menu.clone(), labels, tooltip, thumbbar)
     };
+    if let Some(state) = thumbbar {
+        taskbar_thumbbar::update(app, state);
+    }
     if let (Some(menu), Some(labels)) = (menu, labels) {
         let _ = menu.track.set_text(&labels.track);
         let _ = menu.track.set_enabled(labels.has_track);
@@ -766,7 +962,9 @@ fn refresh(app: &AppHandle) {
         #[cfg(target_os = "macos")]
         {
             let _ = menu.menu_bar_lyrics.set_text(&labels.menu_bar_lyrics);
-            let _ = menu.menu_bar_lyrics.set_checked(labels.show_menu_bar_lyrics);
+            let _ = menu
+                .menu_bar_lyrics
+                .set_checked(labels.show_menu_bar_lyrics);
         }
         let _ = menu.quit.set_text(&labels.quit);
     }
@@ -777,7 +975,10 @@ fn refresh(app: &AppHandle) {
     }
     #[cfg(target_os = "macos")]
     {
-        let title = TRAY.lock().as_mut().and_then(TrayRuntime::take_menu_bar_title_update);
+        let title = TRAY
+            .lock()
+            .as_mut()
+            .and_then(TrayRuntime::take_menu_bar_title_update);
         if let Some(title) = title {
             if let Some(tray) = app.tray_by_id(TRAY_ID) {
                 let next = (!title.is_empty()).then_some(title.as_str());
@@ -798,7 +999,9 @@ fn refresh(app: &AppHandle) {
 pub fn sync_playing(app: &AppHandle, is_playing: bool) {
     {
         let mut guard = TRAY.lock();
-        let Some(runtime) = guard.as_mut() else { return };
+        let Some(runtime) = guard.as_mut() else {
+            return;
+        };
         if runtime.is_playing == is_playing {
             return;
         }
@@ -826,13 +1029,24 @@ pub fn publish_tray_snapshot(
 ) -> AppResult<()> {
     require_window(&window, "main")?;
     sanitize(&mut snapshot);
+    crate::window_title::update(&app, window_title_track(&snapshot));
     {
         let mut guard = TRAY.lock();
-        let Some(runtime) = guard.as_mut() else { return Ok(()) };
+        let Some(runtime) = guard.as_mut() else {
+            return Ok(());
+        };
         runtime.snapshot = snapshot;
     }
     refresh(&app);
     Ok(())
+}
+
+/// 窗口标题取当前曲目而不是托盘曲目：后者只在有播放会话时才有
+fn window_title_track(snapshot: &TraySnapshot) -> Option<(&str, &str)> {
+    snapshot
+        .current_track
+        .as_ref()
+        .map(|track| (track.title.as_str(), track.artist.as_str()))
 }
 
 #[tauri::command]
@@ -856,7 +1070,11 @@ pub fn tray_popup_ready(
     let metrics = layout.and_then(|layout| {
         let physical_width = window.inner_size().ok()?.width as f64;
         let monitor_scale = window.scale_factor().ok()?;
-        Some(PopupMetrics::measured(layout, physical_width, monitor_scale))
+        Some(PopupMetrics::measured(
+            layout,
+            physical_width,
+            monitor_scale,
+        ))
     });
     let anchor = TRAY.lock().as_mut().and_then(|runtime| {
         if let Some(metrics) = metrics {
@@ -868,6 +1086,8 @@ pub fn tray_popup_ready(
     });
     if let Some(anchor) = anchor {
         show_popup(&app, &window, anchor);
+    } else {
+        release_hidden_popup(&app);
     }
     Ok(())
 }
@@ -876,6 +1096,11 @@ pub fn tray_popup_ready(
 pub fn tray_popup_action(app: AppHandle, window: WebviewWindow, action: String) -> AppResult<()> {
     require_window(&window, POPUP_LABEL)?;
     match action.as_str() {
+        // request_quit 先标记正在退出，再隐藏面板，避免最后一个 WebView 销毁时抢在落盘前退出。
+        "quit" => {
+            request_quit(&app);
+            return Ok(());
+        }
         // 切歌、播放暂停后面板保持打开，方便连续操作
         "previous" | "toggle" | "next" => {}
         _ => hide_popup(&app),
@@ -890,9 +1115,14 @@ pub fn tray_popup_action(app: AppHandle, window: WebviewWindow, action: String) 
 #[tauri::command]
 pub fn quit_app(app: AppHandle, window: WebviewWindow) -> AppResult<()> {
     require_window(&window, "main")?;
-    QUITTING.store(true, Ordering::Release);
-    app.exit(0);
+    quit::finish(&app);
     Ok(())
+}
+
+/// 前端的关闭处理拿到窗口关闭的决定权：托盘不可用时它要走退出流程，而不是只落盘等着收进托盘
+#[tauri::command]
+pub fn tray_available() -> bool {
+    is_available()
 }
 
 #[cfg(test)]
@@ -916,6 +1146,71 @@ mod tests {
             is_playing,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn appindicator_probe_stops_at_first_loadable_library() {
+        let mut attempts = Vec::new();
+        let found = find_appindicator(|name| {
+            attempts.push(name.to_string());
+            if name == "libappindicator3.so.1" {
+                Ok(())
+            } else {
+                Err("cannot open shared object file".into())
+            }
+        });
+        assert_eq!(found, Ok("libappindicator3.so.1"));
+        assert_eq!(
+            attempts,
+            ["libayatana-appindicator3.so.1", "libappindicator3.so.1"]
+        );
+    }
+
+    #[test]
+    fn appindicator_probe_reports_every_failure_instead_of_panicking() {
+        let mut attempts = 0;
+        let error = find_appindicator(|name| {
+            attempts += 1;
+            Err(if name.starts_with("libayatana") {
+                "/usr/lib/libdbusmenu-glib.so.4: undefined symbol: g_once_init_leave_pointer".into()
+            } else {
+                format!("{name}: cannot open shared object file")
+            })
+        })
+        .unwrap_err();
+        assert_eq!(attempts, APPINDICATOR_LIBRARIES.len());
+        for name in APPINDICATOR_LIBRARIES {
+            assert!(error.contains(&format!("{name}: ")), "{error}");
+        }
+        assert!(error.contains("g_once_init_leave_pointer"), "{error}");
+    }
+
+    #[test]
+    fn thumbbar_state_mirrors_tray_labels_and_playback() {
+        let track = TrayTrack {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            cover_url: String::new(),
+        };
+        let idle = runtime_with(None, false).thumbbar_state();
+        assert!(!idle.has_track);
+        assert_eq!(idle.toggle, "Play");
+        assert_eq!(idle.next, "下一首");
+
+        let playing = runtime_with(Some(track), true).thumbbar_state();
+        assert!(playing.has_track && playing.is_playing);
+        assert_eq!(playing.toggle, "Pause");
+    }
+
+    #[test]
+    fn thumbbar_update_is_sent_only_when_state_changes() {
+        let mut runtime = runtime_with(None, false);
+        assert!(runtime.take_thumbbar_update().is_some());
+        assert!(runtime.take_thumbbar_update().is_none());
+        runtime.is_playing = true;
+        let changed = runtime.take_thumbbar_update().expect("play state changed");
+        assert!(changed.is_playing);
+        assert!(runtime.take_thumbbar_update().is_none());
     }
 
     #[test]
@@ -958,7 +1253,10 @@ mod tests {
     #[test]
     fn menu_bar_lyrics_follow_the_switch_and_clear_without_a_track() {
         let mut runtime = runtime_with(
-            Some(TrayTrack { title: "Song".into(), ..Default::default() }),
+            Some(TrayTrack {
+                title: "Song".into(),
+                ..Default::default()
+            }),
             true,
         );
         runtime.snapshot.menu_bar_lyric = "当前歌词".into();
@@ -969,7 +1267,10 @@ mod tests {
         assert_eq!(runtime.menu_bar_title(), "当前歌词");
         assert!(runtime.menu_labels().show_menu_bar_lyrics);
         assert_eq!(runtime.menu_labels().menu_bar_lyrics, "菜单栏歌词");
-        runtime.snapshot.texts.insert("menu_bar_lyrics".into(), "Menu bar lyrics".into());
+        runtime
+            .snapshot
+            .texts
+            .insert("menu_bar_lyrics".into(), "Menu bar lyrics".into());
         assert_eq!(runtime.menu_labels().menu_bar_lyrics, "Menu bar lyrics");
 
         runtime.snapshot.track = None;
@@ -979,20 +1280,49 @@ mod tests {
     #[test]
     fn menu_bar_title_updates_only_on_text_changes_and_clears_on_disable() {
         let mut runtime = runtime_with(
-            Some(TrayTrack { title: "Song".into(), ..Default::default() }),
+            Some(TrayTrack {
+                title: "Song".into(),
+                ..Default::default()
+            }),
             true,
         );
         runtime.snapshot.show_menu_bar_lyrics = true;
         runtime.snapshot.menu_bar_lyric = "First line".into();
-        assert_eq!(runtime.take_menu_bar_title_update(), Some("First line".into()));
+        assert_eq!(
+            runtime.take_menu_bar_title_update(),
+            Some("First line".into())
+        );
         assert_eq!(runtime.take_menu_bar_title_update(), None);
         runtime.is_playing = false;
         assert_eq!(runtime.take_menu_bar_title_update(), None);
         runtime.snapshot.menu_bar_lyric = "Second line".into();
-        assert_eq!(runtime.take_menu_bar_title_update(), Some("Second line".into()));
+        assert_eq!(
+            runtime.take_menu_bar_title_update(),
+            Some("Second line".into())
+        );
         runtime.snapshot.show_menu_bar_lyrics = false;
         assert_eq!(runtime.take_menu_bar_title_update(), Some(String::new()));
         assert_eq!(runtime.take_menu_bar_title_update(), None);
+    }
+
+    #[test]
+    fn window_title_keeps_the_track_while_the_tray_has_no_session() {
+        let mut snapshot = TraySnapshot {
+            track: None,
+            current_track: Some(TitleTrack {
+                title: "  Song ".into(),
+                artist: "Artist".into(),
+            }),
+            ..Default::default()
+        };
+        sanitize(&mut snapshot);
+        assert_eq!(window_title_track(&snapshot), Some(("Song", "Artist")));
+        snapshot.current_track = None;
+        assert_eq!(
+            window_title_track(&snapshot),
+            None,
+            "没有当前曲目时回退应用名"
+        );
     }
 
     #[test]
@@ -1051,7 +1381,10 @@ mod tests {
                 vars: [
                     ("--md-primary".to_string(), "rgb(1, 2, 3)".to_string()),
                     ("color".to_string(), "red".to_string()),
-                    ("--md-on-primary".to_string(), "red; background: url(x)".to_string()),
+                    (
+                        "--md-on-primary".to_string(),
+                        "red; background: url(x)".to_string(),
+                    ),
                 ]
                 .into_iter()
                 .collect(),
@@ -1067,7 +1400,10 @@ mod tests {
     #[test]
     fn popup_grows_with_windows_text_size_so_quit_stays_visible() {
         // 150% 显示器缩放 + 125% 文本大小：300 逻辑宽的窗口里页面只有 240 CSS 宽
-        let layout = TrayPopupLayout { css_width: 240.0, content_height: 316.0 };
+        let layout = TrayPopupLayout {
+            css_width: 240.0,
+            content_height: 316.0,
+        };
         let metrics = PopupMetrics::measured(layout, 450.0, 1.5);
         assert!((metrics.text_scale - 1.25).abs() < 1e-9);
         assert_eq!(metrics.physical_size(1.5), (563, 593));
@@ -1077,9 +1413,18 @@ mod tests {
 
     #[test]
     fn popup_layout_ignores_broken_measurements() {
-        let broken = TrayPopupLayout { css_width: 0.0, content_height: f64::NAN };
-        assert_eq!(PopupMetrics::measured(broken, 300.0, 1.0), PopupMetrics::default());
-        let tiny = TrayPopupLayout { css_width: 600.0, content_height: 10_000.0 };
+        let broken = TrayPopupLayout {
+            css_width: 0.0,
+            content_height: f64::NAN,
+        };
+        assert_eq!(
+            PopupMetrics::measured(broken, 300.0, 1.0),
+            PopupMetrics::default()
+        );
+        let tiny = TrayPopupLayout {
+            css_width: 600.0,
+            content_height: 10_000.0,
+        };
         let metrics = PopupMetrics::measured(tiny, 300.0, 1.0);
         assert_eq!(metrics.text_scale, POPUP_TEXT_SCALE_RANGE.0);
         assert_eq!(metrics.content_height, POPUP_CONTENT_HEIGHT_RANGE.1);

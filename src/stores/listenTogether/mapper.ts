@@ -3,9 +3,12 @@
  * stableKey 生成规则与安卓端一致
  */
 import type { TrackInfo } from '@/stores/player'
-import { LtChannels, type ListenTogetherTrack } from './protocol'
+import { isServerTrack } from '@/modules/server/serverSong'
+import { isModTrack, MOD_SOURCE } from '@/modules/mods/songRef'
+import { isShareableChannel, LtChannels, type ListenTogetherTrack } from './protocol'
 import { setLtQueueReference } from './queue'
 import { orderLtStreamUrlsForPreference } from './streamQuality'
+import { trustedInboundStreamUrls } from '@/modules/playback/streamTrust'
 
 type PayloadRecord = Record<string, unknown>
 
@@ -77,60 +80,6 @@ function sanitizeOutboundMediaUri(mediaUri?: string): string | undefined {
   return v
 }
 
-// 入站 streamUrl 白名单：除 http(s) 外还要匹配曲目来源的 CDN 域名，
-// 否则任意房间成员都能把第三方 URL 伪装成音频直链投递到播放器
-export function isTrustedInboundStreamUrl(url?: string, channelId?: string): boolean {
-  if (!url) return false
-  const v = url.trim()
-  if (!v) return false
-  let parsed: URL
-  try {
-    parsed = new URL(v)
-  } catch {
-    return false
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
-  const host = parsed.hostname.toLowerCase()
-  if (!host) return false
-  switch (channelId) {
-    case LtChannels.NETEASE:
-      return host === 'music.126.net' || host.endsWith('.music.126.net')
-    case LtChannels.BILIBILI:
-      return host === 'bilivideo.com'
-        || host.endsWith('.bilivideo.com')
-        || host === 'bilivideo.cn'
-        || host.endsWith('.bilivideo.cn')
-        || host === 'hdslb.com'
-        || host.endsWith('.hdslb.com')
-        || host === 'mountaintoys.cn'
-        || host.endsWith('.mountaintoys.cn')
-    case LtChannels.YOUTUBE_MUSIC:
-      return host === 'googlevideo.com'
-        || host.endsWith('.googlevideo.com')
-        || host === 'youtube.com'
-        || host.endsWith('.youtube.com')
-        || host === 'youtube-nocookie.com'
-        || host.endsWith('.youtube-nocookie.com')
-    default:
-      return false
-  }
-}
-
-export function trustedInboundStreamUrls(
-  channelId: string,
-  streamUrls?: readonly string[] | null,
-  legacyStreamUrl?: string | null,
-): string[] {
-  const limit = channelId === LtChannels.BILIBILI ? 2
-    : channelId === LtChannels.YOUTUBE_MUSIC ? 1 : 3
-  const candidates = [...(streamUrls || []), legacyStreamUrl]
-  const trusted = candidates
-    .filter((url): url is string => typeof url === 'string')
-    .map(url => url.trim())
-    .filter(url => isTrustedInboundStreamUrl(url, channelId))
-  return [...new Set(trusted)].slice(0, limit)
-}
-
 /**
  * TrackInfo -> ListenTogetherTrack
  * 解析 track.id / syncPayload -> 填充 channelId/audioId/subAudioId/playlistContextId
@@ -157,7 +106,13 @@ export function trackInfoToLtTrack(
   let playlistContextId: string | undefined
   let mediaUri: string | undefined
 
-  if (track.id.startsWith('netease:') || payloadChannel === LtChannels.NETEASE) {
+  if (isModTrack(track)) {
+    channelId = LtChannels.MOD
+    audioId = track.id.slice(MOD_SOURCE.length + 1)
+  } else if (isServerTrack(track) || payloadChannel === LtChannels.SUBSONIC) {
+    channelId = LtChannels.SUBSONIC
+    audioId = payloadAudioId || track.id.replace(/^subsonic:/, '')
+  } else if (track.id.startsWith('netease:') || payloadChannel === LtChannels.NETEASE) {
     channelId = LtChannels.NETEASE
     audioId = payloadAudioId || track.id.replace(/^netease:/i, '')
   } else if (track.id.startsWith('qq:') || payloadChannel === LtChannels.QQ_MUSIC) {
@@ -202,7 +157,8 @@ export function trackInfoToLtTrack(
     mediaUri = sanitizeOutboundMediaUri(payloadMediaUri)
   }
 
-  if (!mediaUri && payloadMediaUri) {
+  const ownedElsewhere = channelId === LtChannels.SUBSONIC || channelId === LtChannels.MOD
+  if (!mediaUri && payloadMediaUri && !ownedElsewhere) {
     mediaUri = sanitizeOutboundMediaUri(payloadMediaUri)
   }
 
@@ -222,7 +178,8 @@ export function trackInfoToLtTrack(
     artist: track.artist,
     album: track.album || undefined,
     durationMs: track.durationMs,
-    coverUrl: track.coverUrl || undefined,
+    // 服务器封面地址带着用户自己的服务器地址，不能发给别人；模组的封面别人也打不开
+    coverUrl: ownedElsewhere ? undefined : track.coverUrl || undefined,
   }
   if (track.playlistKey) {
     try {
@@ -366,8 +323,8 @@ export function toShareableQueueSnapshot(
     // QQ Music 没有 Android 对应频道，不能让 Android 把它改写成 netease
     // 后再参与 currentIndex/stableKey 仲裁；跨端房间统一排除这类曲目
     if (
-      ltTrack.channelId === LtChannels.QQ_MUSIC
-      || (!includeLocal && ltTrack.channelId === LtChannels.LOCAL)
+      !isShareableChannel(ltTrack.channelId)
+      && !(includeLocal && ltTrack.channelId === LtChannels.LOCAL)
     ) {
       continue
     }

@@ -5,8 +5,10 @@ import { useListenTogetherStore } from '@/stores/listenTogether'
 import { useI18n } from 'vue-i18n'
 import { useIncrementalList } from '@/composables/useIncrementalList'
 import BilibiliCoverImage from './BilibiliCoverImage.vue'
-import ContextMenu from '@/components/ui/ContextMenu.vue'
+import ModContextMenu from '@/components/mods/app/ModContextMenu.vue'
 import { useTrackDownloadMenu } from '@/composables/useTrackDownloadMenu'
+import { useHeartbeatDislike } from '@/composables/useHeartbeatDislike'
+import { resolveQueueEntryIndex } from '@/modules/playback/playbackQueue'
 import {
   createContextMenuItem,
   createContextMenuSeparator,
@@ -16,7 +18,6 @@ import {
 } from '@/utils/contextMenu'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
 
-const props = defineProps<{ overlay?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const player = usePlayerStore()
 const listenTogether = useListenTogetherStore()
@@ -221,15 +222,20 @@ async function moveQueueByKeyboard(event: KeyboardEvent, index: number) {
 
 const queueContextMenuOpen = ref(false)
 const queueContextMenuPosition = ref<ContextMenuPosition>({ x: 0, y: 0 })
-const queueContextMenuIndex = ref(-1)
+// 记下菜单对应的那首歌而不是下标：菜单开着时心动推荐可能插进队列，下标会指到别的歌
+const queueContextMenuTrack = ref<TrackInfo | null>(null)
+let queueContextMenuSlot = -1
 
 const { downloadMenuItem, downloadFromMenu } = useTrackDownloadMenu(
-  () => player.queue[queueContextMenuIndex.value],
+  () => queueContextMenuTrack.value,
   closeQueueContextMenu,
 )
 
+const { canDislike, dislikeLabel, toggleDislike } = useHeartbeatDislike()
+
 const queueContextMenuItems = computed<readonly ContextMenuItem[]>(() => {
-  if (queueContextMenuIndex.value < 0 || !player.queue[queueContextMenuIndex.value]) return []
+  const track = queueContextMenuTrack.value
+  if (!track) return []
 
   return [
     createContextMenuItem(t('player.play_all'), {
@@ -245,6 +251,7 @@ const queueContextMenuItems = computed<readonly ContextMenuItem[]>(() => {
       icon: 'add_to_queue',
     }),
     downloadMenuItem.value,
+    ...(canDislike(track) ? [createContextMenuItem(dislikeLabel(track), { id: 'dislike', icon: 'thumb_down' })] : []),
     createContextMenuSeparator('queue-actions'),
     createContextMenuItem(t('common.delete'), {
       id: 'remove',
@@ -275,19 +282,20 @@ function openQueueContextMenu(event: MouseEvent, index: number) {
   queueContextMenuPosition.value = isMoreButton
     ? { x: rect.right, y: rect.bottom }
     : { x: event.clientX, y: event.clientY }
-  queueContextMenuIndex.value = index
+  queueContextMenuTrack.value = player.queue[index] ?? null
+  queueContextMenuSlot = index
   queueContextMenuOpen.value = true
 }
 
 function closeQueueContextMenu() {
   queueContextMenuOpen.value = false
-  queueContextMenuIndex.value = -1
+  queueContextMenuTrack.value = null
 }
 
 function handleQueueContextMenuClick(item: ContextMenuActionItem) {
-  const index = queueContextMenuIndex.value
-  const track = player.queue[index]
-  if (!track) return
+  const track = queueContextMenuTrack.value
+  const index = track ? resolveQueueEntryIndex(player.queue, track, queueContextMenuSlot) : -1
+  if (!track || index < 0) return
 
   switch (item.id) {
     case 'play':
@@ -302,6 +310,9 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
     case 'download':
       void downloadFromMenu()
       break
+    case 'dislike':
+      toggleDislike(track)
+      break
     case 'remove':
       removeFromQueue(index)
       break
@@ -310,7 +321,7 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
 </script>
 
 <template>
-  <div class="queue-overlay" :class="{ 'queue-overlay--inline': overlay }" @click.self="emit('close')">
+  <div class="queue-overlay" @click.self="emit('close')">
     <div class="queue-panel">
       <header class="queue-header">
         <h3>{{ t('player.queue') }}</h3>
@@ -376,7 +387,20 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
             <span v-else class="material-symbols-rounded filled">music_note</span>
           </div>
           <div class="qi-info">
-            <div class="qi-title">{{ entry.track.title }}</div>
+            <div class="qi-title">
+              <span
+                v-if="player.isHeartbeatInserted(entry.track)"
+                class="qi-heartbeat"
+                :title="t('player.heartbeat_recommended')"
+                :aria-label="t('player.heartbeat_recommended')"
+                role="img"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
+                  <path d="M7.6 11.2h2.2l1-2.6 1.7 5.6 1.1-3.4.9 1.6h2.3" />
+                </svg>
+              </span>{{ entry.track.title }}
+            </div>
             <div class="qi-meta">{{ entry.track.artist }}</div>
           </div>
           <div class="qi-duration">{{ formatDuration(entry.track.durationMs) }}</div>
@@ -401,11 +425,12 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
       </div>
     </div>
 
-    <ContextMenu
+    <ModContextMenu
       v-model:open="queueContextMenuOpen"
       :x="queueContextMenuPosition.x"
       :y="queueContextMenuPosition.y"
       :items="queueContextMenuItems"
+      :track="queueContextMenuTrack"
       @click="handleQueueContextMenuClick"
       @close="closeQueueContextMenu"
     />
@@ -413,97 +438,28 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
 </template>
 
 <style scoped lang="scss">
+@use '@/styles/equalizer-bars' as *;
+
 .queue-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.4);
+  background: rgb(0 0 0 / 0.24);
   z-index: 250;
   display: flex;
   justify-content: flex-end;
+  padding: calc(var(--titlebar-height, 36px) + 6px) 10px 10px;
 }
 
 .queue-panel {
-  width: 380px;
-  max-width: 90vw;
+  width: 400px;
+  max-width: calc(100vw - 20px);
   height: 100%;
-  background: var(--md-surface-container);
+  background: var(--clean-dialog-surface);
   display: flex;
   flex-direction: column;
-  box-shadow: -4px 0 24px rgba(0, 0, 0, 0.3);
-}
-
-/* 覆盖模式：与评论区同一套玻璃规格，靠右浮在歌词区上方 */
-.queue-overlay--inline {
-  position: absolute;
-  inset: 0;
-  z-index: 30;
-  background: transparent;
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-
-  .queue-panel {
-    width: 60%;
-    max-width: none;
-    height: calc(100% - 12px);
-    margin-right: 2px;
-    border-radius: 18px;
-    /* 与播放页同底色：只做暗化 + 轻度磨砂，不加白色蒙层。
-       blur 保持较小，底下的动态着色器才透得出来（72px 会把色彩流动平均掉）。 */
-    background: rgb(0 0 0 / 0.24);
-    backdrop-filter: blur(20px) saturate(150%);
-    border: 1px solid rgb(255 255 255 / 0.12);
-    /* 关键：面板根要显式给亮色，否则文字继承全局的深色（浅色主题下变黑字） */
-    color: #ffffff;
-    box-shadow: none;
-    overflow: hidden;
-
-    --md-on-surface: #ffffff;
-    --md-on-surface-variant: rgb(255 255 255 / 0.72);
-    --md-surface: rgb(255 255 255 / 0.08);
-    --md-surface-container: rgb(255 255 255 / 0.06);
-    --md-surface-container-high: rgb(255 255 255 / 0.11);
-    --md-outline-variant: rgb(255 255 255 / 0.14);
-
-    /* 清空队列：方案 A，白字 + 白细边 + 透明底，与右侧圆形图标按钮同系；
-       hover 只用中性加深，不再出现红色警示色 */
-    .queue-clear {
-      color: #ffffff;
-      border-color: rgb(255 255 255 / 0.28);
-      &:hover { background: rgb(255 255 255 / 0.1); }
-      &:focus-visible { outline-color: rgb(255 255 255 / 0.7); }
-    }
-
-    /* 当前播放项：只保留浅色底，不再显示最左侧的强调色条 */
-    .queue-item.active {
-      background: rgb(255 255 255 / 0.1);
-    }
-
-    /* 正在播放的歌名不用主题色（浅色主题下常常糊在底色里），改用更亮的白 + 加粗 */
-    .queue-item .qi-title { color: rgb(255 255 255 / 0.9); }
-    .queue-item.active .qi-title {
-      color: #ffffff;
-      font-weight: 600;
-      text-shadow: 0 0 10px rgb(255 255 255 / 0.35);
-    }
-
-    /* 左侧的播放音频图标同样固定为白色，不跟随主题色 */
-    .queue-item .equalizer-bars .bar { background: #ffffff; }
-    .queue-item .qi-playing { color: #ffffff; }
-  }
-}
-
-/* 覆盖模式的进场：与评论区完全同款（从下往上浮 24px + 淡入淡出）。
-   选择器必须比下面的非 inline 通用规则多一个 .queue-overlay：
-   否则通用规则因特异性打平且位置靠后，会把它覆盖成「从右侧滑入、无 opacity 过渡」。 */
-.queue-overlay.queue-overlay--inline.queue-sheet-enter-from,
-.queue-overlay.queue-overlay--inline.queue-sheet-leave-to {
-  .queue-panel { transform: translateY(24px); opacity: 0; }
-}
-
-.queue-overlay.queue-overlay--inline.queue-sheet-enter-active .queue-panel,
-.queue-overlay.queue-overlay--inline.queue-sheet-leave-active .queue-panel {
-  transition: transform 260ms var(--ease-emphasized-decel), opacity 200ms ease;
+  overflow: hidden;
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-3), 0 0 0 1px var(--hairline);
 }
 
 /* 由父级 <Transition name="queue-sheet"> 驱动：开合都是 transition，半路反向会从当前位置收回 */
@@ -527,7 +483,7 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
   align-items: center;
   gap: 8px;
   padding: 16px 20px;
-  border-bottom: 1px solid var(--md-outline-variant);
+  border-bottom: 1px solid var(--hairline);
   flex-shrink: 0;
 
   h3 {
@@ -537,7 +493,7 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
 }
 
 .queue-count {
-  font-size: 12px;
+  font-size: var(--fs-12);
   font-weight: 600;
   color: var(--md-on-primary);
   background: var(--md-primary);
@@ -547,20 +503,15 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
   text-align: center;
 }
 
-/* 方案 A：中性细边胶囊。破坏性语义不再用红色表达，靠边框明确「这是一个按钮」；
-   静止态用主题变量（侧边栏/浅色主题也清晰），浮层里再由 .queue-overlay--inline 覆盖成白字白边。 */
 .queue-clear {
-  font-size: 12px;
+  font-size: var(--fs-12);
   font-weight: 500;
-  color: var(--md-on-surface);
-  background: transparent;
-  border: 1px solid var(--md-outline-variant);
+  color: var(--md-error, #FFB4AB);
   padding: 6px 12px;
   border-radius: var(--radius-full);
-  transition: background var(--duration-short), border-color var(--duration-short);
+  transition: background var(--duration-short);
 
-  &:hover { background: var(--md-surface-container-high); }
-  &:focus-visible { outline: 2px solid var(--md-primary); outline-offset: 2px; }
+  &:hover { background: color-mix(in srgb, var(--md-error, #FFB4AB) 10%, transparent); }
 }
 
 .queue-close,
@@ -585,9 +536,9 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
   justify-content: space-between;
   gap: 8px;
   padding: 8px 20px;
-  border-bottom: 1px solid var(--md-outline-variant);
+  border-bottom: 1px solid var(--hairline);
   flex-shrink: 0;
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--md-on-surface-variant);
 }
 
@@ -612,7 +563,7 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
   flex: 1;
   gap: 10px;
   color: var(--md-on-surface-variant);
-  font-size: 14px;
+  font-size: var(--fs-14);
 }
 
 .queue-list {
@@ -662,7 +613,7 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
 }
 
 .qi-num {
-  font-size: 12px;
+  font-size: var(--fs-12);
   color: var(--md-on-surface-variant);
   font-weight: 500;
 }
@@ -672,31 +623,7 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
   color: var(--md-primary);
 }
 
-.equalizer-bars {
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-  gap: 2px;
-  width: 16px;
-  height: 16px;
-
-  .bar {
-    width: 3px;
-    border-radius: 1.5px;
-    background: var(--md-primary);
-    animation: eq-bounce 0.8s ease-in-out infinite alternate;
-
-    &:nth-child(1) { height: 30%; animation-delay: 0s; }
-    &:nth-child(2) { height: 60%; animation-delay: 0.2s; }
-    &:nth-child(3) { height: 45%; animation-delay: 0.4s; }
-  }
-}
-
-@keyframes eq-bounce {
-  0%   { height: 20%; }
-  50%  { height: 90%; }
-  100% { height: 30%; }
-}
+.equalizer-bars { @include equalizer-bars(16px); }
 
 .qi-cover {
   width: 38px;
@@ -719,7 +646,7 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
 }
 
 .qi-title {
-  font-size: 13px;
+  font-size: var(--fs-13);
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -727,8 +654,40 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
   transition: color var(--duration-short);
 }
 
+// 心动推荐插进来的歌：标题前一枚线稿心电图标，跟随行的主色
+.qi-heartbeat {
+  display: inline-flex;
+  width: 14px;
+  height: 14px;
+  margin-right: 6px;
+  vertical-align: -2px;
+  color: var(--md-primary);
+  animation: qi-heartbeat-in 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+
+  svg {
+    width: 100%;
+    height: 100%;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  path + path { stroke-width: 1.8; }
+}
+
+@keyframes qi-heartbeat-in {
+  from { opacity: 0; transform: scale(0.4); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qi-heartbeat { animation: none; }
+}
+
 .qi-meta {
-  font-size: 11px;
+  font-size: var(--fs-11);
   color: var(--md-on-surface-variant);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -736,7 +695,7 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
 }
 
 .qi-duration {
-  font-size: 11px;
+  font-size: var(--fs-11);
   color: var(--md-on-surface-variant);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;

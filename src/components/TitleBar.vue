@@ -3,7 +3,9 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { UnlistenFn } from '@tauri-apps/api/event'
+import { appIconUrl } from '@/modules/settings/appIcon'
 import { isMacPlatform } from '@/modules/shortcuts/platform'
+import { useSettingsStore } from '@/stores/settings'
 
 const props = withDefaults(defineProps<{
   forceLight?: boolean
@@ -22,6 +24,7 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
+const settings = useSettingsStore()
 const titleBarTrackText = computed(() => (
   props.hasPlaybackSession ? props.albumName || props.trackName || '' : ''
 ))
@@ -82,7 +85,9 @@ onMounted(async () => {
     const release = await appWindow.onResized(scheduleMaximizedRefresh)
     if (disposed) { release(); return }
     unlistenResize = release
-  } catch {}
+  } catch {
+    // 浏览器开发模式没有窗口事件，最大化状态只靠下面的主动刷新
+  }
   if (!disposed) await refreshMaximized()
 })
 
@@ -109,7 +114,7 @@ onUnmounted(() => {
     }"
     data-tauri-drag-region
   >
-    <!-- macOS 原生红绿灯安全区（92px，红绿灯 x=20 起），避免内容压住系统交通灯 -->
+    <!-- 为 macOS 原生红绿灯预留拖动区 -->
     <div v-if="isMac && !isFullscreen" class="tb-traffic-safe-area" data-tauri-drag-region></div>
 
     <div class="tb-left-slot">
@@ -117,7 +122,7 @@ onUnmounted(() => {
       <div class="tb-left-stack" data-tauri-drag-region>
         <transition name="tb-brand-fade">
           <div v-if="!nowPlaying" key="brand" class="tb-brand" data-tauri-drag-region>
-            <img src="/app-icon.png" alt="logo" class="tb-icon" />
+            <img :src="appIconUrl(settings.appIcon)" alt="logo" class="tb-icon" />
             <span class="tb-title">NeriPlayer</span>
           </div>
         </transition>
@@ -155,6 +160,9 @@ onUnmounted(() => {
     <div class="tb-right-slot">
       <!-- 固定宽度槽，避免 more 显隐时右侧跳动 -->
       <div class="tb-right-stack">
+        <transition name="tb-arrow-fade">
+          <div v-if="nowPlaying && hasPlaybackSession" class="tb-np-extra"><slot name="actions" /></div>
+        </transition>
         <transition name="tb-arrow-fade">
           <button
             v-if="nowPlaying && hasPlaybackSession"
@@ -366,6 +374,18 @@ onUnmounted(() => {
   transform: translateY(-50%);
 }
 
+/* 更多按钮左边，外面放进来的按钮 */
+.tb-np-extra {
+  position: absolute;
+  top: 50%;
+  right: 38px;
+  display: flex;
+  gap: 2px;
+  opacity: 0.8;
+  transform: translateY(-50%);
+  --mod-bar-ink: currentColor;
+}
+
 /* 普通模式 */
 .tb-brand {
   display: flex;
@@ -387,7 +407,7 @@ onUnmounted(() => {
 
 .tb-title {
   font-family: var(--font-family);
-  font-size: 13px;
+  font-size: var(--fs-13);
   font-weight: 700;
   color: inherit;
   letter-spacing: 0.2px;
@@ -461,10 +481,10 @@ onUnmounted(() => {
 }
 
 .tb-np-label {
-  font-size: 10px;
+  font-size: var(--fs-10);
   font-weight: 600;
   color: inherit;
-  opacity: 0.45;
+  opacity: 0.6;
   text-transform: uppercase;
   letter-spacing: 1.2px;
   line-height: 1.2;
@@ -474,7 +494,7 @@ onUnmounted(() => {
 }
 
 .tb-np-track {
-  font-size: 12px;
+  font-size: var(--fs-12);
   font-weight: 600;
   color: inherit;
   opacity: 0.85;
@@ -498,13 +518,25 @@ onUnmounted(() => {
 /* 公共 */
 .tb-drag {
   flex: 1;
-  pointer-events: auto;
+  /* 普通模式下内容区顶栏这一行归页面（吸顶栏自带拖动区），这里不再拦截点击 */
+  pointer-events: none;
+
+  .tb-np-mode & { pointer-events: auto; }
 }
 
-/* macOS 原生红绿灯安全区：trafficLightPosition x=20，按钮组宽 ~52px，
-   右侧再留 ~20px 呼吸空间 -> 92px */
+/* 侧栏收成图标栏时品牌会伸进内容区与页面顶栏重叠，隐藏。
+   空出来的左槽也要放行点击，否则这块透明区域会盖住下面页面的返回按钮。
+   整个选择器必须都写在 :global() 里：Vue 会丢掉 :global(X) 后面的部分，
+   写成 :global(html.sidebar-collapsed) .tb-brand 实际编译成 html.sidebar-collapsed，整页被隐藏 */
+:global(html.sidebar-collapsed .title-bar:not(.tb-np-mode) .tb-brand) {
+  opacity: 0;
+}
+:global(html.sidebar-collapsed .title-bar:not(.tb-np-mode) :is(.tb-left-slot, .tb-left-stack, .tb-brand)) {
+  pointer-events: none;
+}
+
 .tb-traffic-safe-area {
-  width: calc(92px / var(--app-ui-scale, 1));
+  width: var(--traffic-light-safe-width);
   height: 100%;
   flex: 0 0 auto;
   pointer-events: auto;
@@ -519,19 +551,25 @@ onUnmounted(() => {
   height: var(--titlebar-height, 36px);
 }
 
+/* mac 右侧没有窗口按钮把「更多」往里推：离右边和离上边一样远（68px 顶栏里 36px 的按钮上下各 16px），
+   和左上角的红绿灯对称 */
+.tb-mac .tb-right-slot {
+  margin-right: 16px;
+}
+
 /* mac：更高顶栏下放大播放信息两行字号，与红绿灯/菜单按钮同轴垂直居中 */
 .tb-mac:not(.tb-fullscreen) .tb-np-center {
   gap: 3px;
 }
 
 .tb-mac:not(.tb-fullscreen) .tb-np-label {
-  font-size: 12px;
+  font-size: var(--fs-12);
   letter-spacing: 1px;
   line-height: 1.25;
 }
 
 .tb-mac:not(.tb-fullscreen) .tb-np-track {
-  font-size: 15px;
+  font-size: var(--fs-15);
   line-height: 1.35;
 }
 

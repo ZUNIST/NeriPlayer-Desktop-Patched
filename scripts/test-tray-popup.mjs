@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import * as vue from 'vue'
 import { compileStyleAsync, compileTemplate, parse } from 'vue/compiler-sfc'
 import ts from 'typescript'
+import { loadServerModules } from './server-module-loader.mjs'
 
 const source = await readFile(new URL('../src/views/TrayPopupView.vue', import.meta.url), 'utf8')
 const script = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1]
@@ -228,19 +229,20 @@ await test('theme overrides keep tray opacity on the backdrop image', async () =
   assert.doesNotMatch(result.code, /html\.(?:light|dark)-theme\s*\{/)
 })
 
+const serverModules = loadServerModules()
 async function loadCommonJs(path) {
   const source = await readFile(new URL(path, import.meta.url), 'utf8')
   const exports = {}
-  new Function('exports', ts.transpileModule(source, {
+  new Function('require', 'exports', ts.transpileModule(source, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-  }).outputText)(exports)
+  }).outputText)(name => serverModules[name], exports)
   return exports
 }
 
 const coverCacheModule = await loadCommonJs('../src/utils/bilibiliCoverCache.ts')
 const trackCoverModule = await loadCommonJs('../src/utils/trackCover.ts')
 const lyricTimeline = await loadCommonJs('../src/modules/desktopLyrics/timeline.ts')
-const bridgeSource = await readFile(new URL('../src/modules/tray/bridge.ts', import.meta.url), 'utf8')
+const bridgeSource = await readFile(new URL('../src/integrations/tray.ts', import.meta.url), 'utf8')
 const bridgeCompiled = ts.transpileModule(bridgeSource, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText
@@ -306,7 +308,7 @@ function bridgeRuntime(url, mac = false) {
       assert.ok(request, `cover request must exist for ${source}`)
       request.resolve(value)
     },
-    start() { stop = exports.installTrayBridge({ openNowPlaying() {}, flushBeforeQuit: async () => {} }) },
+    start() { stop = exports.installTrayBridge({ openNowPlaying() {}, quit: async () => {} }) },
     async flush() {
       for (let i = 0; i < 8; i++) await vue.nextTick()
       for (const timer of [...timers]) { timers.delete(timer); timer() }
@@ -368,6 +370,23 @@ await test('menu bar lyrics are bounded, single line, and cleared when playback 
     await bridge.flush()
     assert.equal(bridge.snapshots.at(-1).menuBarLyric, '')
     assert.equal(bridge.consumers, 0)
+  } finally { bridge.stop() }
+})
+
+await test('the window title keeps the current track when pausing drops the playback session', async () => {
+  const bridge = bridgeRuntime('')
+  bridge.start()
+  try {
+    await bridge.flush()
+    assert.deepEqual(bridge.snapshots.at(-1).currentTrack, { title: 'First song', artist: 'Artist' })
+    // 网络曲目加载途中暂停：播放会话清掉、当前曲目还在
+    bridge.player.hasPlaybackSession = false
+    await bridge.flush()
+    assert.equal(bridge.snapshots.at(-1).track, null)
+    assert.deepEqual(bridge.snapshots.at(-1).currentTrack, { title: 'First song', artist: 'Artist' })
+    bridge.player.currentTrack = null
+    await bridge.flush()
+    assert.equal(bridge.snapshots.at(-1).currentTrack, null)
   } finally { bridge.stop() }
 })
 

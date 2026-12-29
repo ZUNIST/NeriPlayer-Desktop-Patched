@@ -1,15 +1,26 @@
-// 向后端取歌词：结果带上歌词实际来自哪个来源（netease、qq、kugou、lrclib、amll_ttml、youtube、local）
+// 向后端取歌词：结果带上歌词实际来自哪个来源（netease、qq、kugou、lrclib、amll_ttml、youtube、local、subsonic）
 import { invoke } from '@tauri-apps/api/core'
-import type { LyricLine } from '@/stores/player'
-import type { DefaultLyricSource } from '@/stores/settings'
+import type { LyricLine } from '@/types/track'
+import type { DefaultLyricSource } from './lyricSourcePreference'
 import { mapBackendLyrics, toEditableRomanizationText } from './lyricsFormat'
 import { defaultLyricMatchKeyword, matchLyrics, type LyricMatchSource } from './lyricMatch'
 import { hasWordTimedLyrics } from './lyricsRequest'
+import { lyricSearchTitles } from './lyricSearchTitle'
+import { isGuessedLyricSource } from './autoLyricConfirm'
+import { isServerTrack } from '@/modules/server/serverSong'
+import { lxSongRefOf } from '@/modules/mods/lx/platforms'
+import { isModTrack } from '@/modules/mods/songRef'
+import { modLyrics } from './modLyrics'
 
 export interface FetchedLyrics {
   /** 没找到歌词时为空 */
   source: string | null
   lines: LyricLine[]
+  /**
+   * 只有 fetchAutomaticLyrics 给出：实际搜到歌词、要请用户核对的歌名，不必核对时为 null。
+   * 由调用方确认结果没过期后再和歌词一起记下，免得过期请求改掉当前歌词的核对提示
+   */
+  searchTitle?: string | null
 }
 
 export interface FetchLyricsArgs {
@@ -20,6 +31,9 @@ export interface FetchLyricsArgs {
   neteaseId: number | null
   qqSongMid: string | null
   youtubeVideoId: string | null
+  /** YouTube 曲目自动匹配用（对齐 Android loadDurationMatchedExternalLyrics），不传时后端按默认偏好 */
+  album?: string | null
+  preferWordTimed?: boolean
 }
 
 interface BackendFetchedLyrics {
@@ -37,12 +51,20 @@ export async function fetchLyrics(args: FetchLyricsArgs): Promise<FetchedLyrics>
   return fromBackend(await invoke<BackendFetchedLyrics>('fetch_lyrics', { ...args }))
 }
 
-interface AutomaticLyricsTrack {
+export interface AutomaticLyricsTrack {
   id: string
   title: string
   artist: string
+  album?: string | null
   durationMs?: number | null
   audioUrl?: string | null
+}
+
+function qqSongMidOf(id: string): string | null {
+  if (id.startsWith('qq:')) return id.slice('qq:'.length) || null
+  // 从洛雪音源搜到的 QQ 音乐歌曲
+  const ref = lxSongRefOf({ id })
+  return ref?.platform === 'tx' ? ref.id.songmid : null
 }
 
 export function fetchLyricsArgsFor(track: AutomaticLyricsTrack): FetchLyricsArgs {
@@ -55,9 +77,16 @@ export function fetchLyricsArgsFor(track: AutomaticLyricsTrack): FetchLyricsArgs
     durationSecs: Math.floor((track.durationMs || 0) / 1000),
     audioPath: track.audioUrl || null,
     neteaseId: Number.isFinite(neteaseId) && neteaseId > 0 ? neteaseId : null,
-    qqSongMid: track.id.startsWith('qq:') ? track.id.slice('qq:'.length) || null : null,
+    qqSongMid: qqSongMidOf(track.id),
     youtubeVideoId: track.id.startsWith('youtube:') ? track.id.slice('youtube:'.length) || null : null,
+    album: track.album || null,
   }
+}
+
+/** 带平台 ID 的曲目按 ID 取词，标题就是正式歌名，不做书名号提取 */
+function titlesToSearch(track: AutomaticLyricsTrack): string[] {
+  const { neteaseId, qqSongMid } = fetchLyricsArgsFor(track)
+  return neteaseId !== null || qqSongMid ? [track.title] : lyricSearchTitles(track.title)
 }
 
 /**
@@ -69,13 +98,46 @@ export async function fetchAutomaticLyrics(
   playbackSource: string | null | undefined,
   preferWordTimed: boolean,
 ): Promise<FetchedLyrics> {
+  if (isServerTrack(track)) return { ...await fetchServerLyrics(track, preferWordTimed), searchTitle: null }
+  // 模组没有歌词时照歌名去找
+  const own = isModTrack(track) ? await modLyrics()?.fetch(track) : null
+  if (own) return { ...own, searchTitle: null }
+  let result: FetchedLyrics = { source: null, lines: [] }
+  for (const title of titlesToSearch(track)) {
+    result = await fetchAutomaticLyricsByTitle({ ...track, title }, playbackSource, preferWordTimed)
+    if (result.lines.length) {
+      // 按原标题搜到的、旁挂文件或视频自带的不必问
+      const guessed = title !== track.title && isGuessedLyricSource(result.source)
+      return { ...result, searchTitle: guessed ? title : null }
+    }
+  }
+  return { ...result, searchTitle: null }
+}
+
+/** 服务器自己的歌词优先，没有时后端再按歌名、歌手、时长匹配（对齐 Android ServerLyricsResolver） */
+async function fetchServerLyrics(track: AutomaticLyricsTrack, preferWordTimed: boolean): Promise<FetchedLyrics> {
+  return fromBackend(await invoke<BackendFetchedLyrics>('fetch_subsonic_lyrics', {
+    trackId: track.id,
+    title: track.title,
+    artist: track.artist,
+    album: track.album || null,
+    durationMs: Math.max(0, Math.round(track.durationMs || 0)),
+    preferWordTimed,
+  }))
+}
+
+async function fetchAutomaticLyricsByTitle(
+  track: AutomaticLyricsTrack,
+  playbackSource: string | null | undefined,
+  preferWordTimed: boolean,
+): Promise<FetchedLyrics> {
   if (prefersWordTimedLyricsFirst(playbackSource, preferWordTimed)) {
     const wordTimed = await fetchWordTimedLyrics({
       title: track.title, artist: track.artist, durationMs: track.durationMs || 0,
     }).catch(() => null)
     if (wordTimed && hasWordTimedLyrics(wordTimed.lines)) return wordTimed
   }
-  return fetchLyrics(fetchLyricsArgsFor(track))
+  return fetchLyrics({ ...fetchLyricsArgsFor(track), preferWordTimed })
 }
 
 const PREFERRED_MATCH_SOURCES: Record<Exclude<DefaultLyricSource, 'automatic'>, LyricMatchSource> = {
@@ -94,7 +156,8 @@ export function preferredLyricMatchSource(
   playbackSource: string | null | undefined,
   preference: DefaultLyricSource,
 ): LyricMatchSource | null {
-  if (preference === 'automatic' || !playbackSource) return null
+  // 模组知道是哪一首歌，先用它给的
+  if (preference === 'automatic' || !playbackSource || playbackSource === 'mod') return null
   const source = PREFERRED_MATCH_SOURCES[preference]
   if (!source || (source === 'netease' && playbackSource === 'netease') || (source === 'qq' && playbackSource === 'qq')) {
     return null
@@ -182,6 +245,41 @@ export async function fetchNeteaseRomanization(
     }
   }
   return pending
+}
+
+export interface QqSongLyrics {
+  /** QQ 原文 LRC；换成 AMLL 逐字歌词时为空 */
+  lyric: string | null
+  translatedLyric: string | null
+  /** AMLL TTML 逐字歌词，没有时 lines 为空 */
+  wordTimed: FetchedLyrics
+}
+
+export interface QqSongLyricsArgs {
+  songMid: string
+  title: string
+  artist: string
+  durationMs: number
+  preferWordTimed: boolean
+}
+
+interface BackendQqSongLyrics {
+  lyric?: string | null
+  translatedLyric?: string | null
+  wordTimed?: BackendFetchedLyrics | null
+}
+
+/**
+ * 选中 QQ 搜索结果后再按 songmid 取歌词（QQ 搜索只给元数据，对齐 Android）；
+ * preferWordTimed 时并发查 AMLL TTML，有逐字歌词就整份换掉 QQ 原文和翻译
+ */
+export async function fetchQqSongLyrics(args: QqSongLyricsArgs): Promise<QqSongLyrics> {
+  const raw = await invoke<BackendQqSongLyrics | null>('fetch_qq_song_lyrics', { ...args })
+  return {
+    lyric: raw?.lyric ?? null,
+    translatedLyric: raw?.translatedLyric ?? null,
+    wordTimed: fromBackend(raw?.wordTimed),
+  }
 }
 
 /** 只要逐字时间轴的歌词（AMLL TTML，其次酷狗 KRC） */

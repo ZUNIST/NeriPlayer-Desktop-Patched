@@ -29,7 +29,6 @@ const locked = computed(() => lockedByEvent.value ?? style.value.locked)
 const hovered = computed(() => (locked.value ? lockedHover.value : pointerInside.value))
 const showToolbar = computed(() => hovered.value && !locked.value)
 const showPanel = computed(() => style.value.background === 'always' || (style.value.background === 'hover' && showToolbar.value))
-const hasLyrics = computed(() => frame.value.lines.length > 0)
 /** 前奏或没有歌词时显示「歌名 - 歌手」 */
 const placeholder = computed(() => {
   if (!frame.value.trackId) return 'NeriPlayer'
@@ -98,8 +97,9 @@ function keydown(event: KeyboardEvent) {
   if (event.key === 'Escape') void close().catch(() => {})
 }
 
-watch(locked, () => {
-  lockedHover.value = false
+// 解锁时收起悬停态；加锁时不清：页面重新加载后，后端补发的悬停事件可能先于快照里的锁定态到达
+watch(locked, (now) => {
+  if (!now) lockedHover.value = false
   void nextTick(reportHitRegion)
 })
 
@@ -266,7 +266,7 @@ onUnmounted(() => {
   gap: 6px;
   min-width: 0;
   color: rgb(255 255 255 / 70%);
-  font-size: 12px;
+  font-size: var(--fs-12);
   text-shadow: 0 1px 4px rgb(0 0 0 / 70%);
 }
 
@@ -321,7 +321,16 @@ onUnmounted(() => {
   transition: opacity 0.18s ease;
 }
 
-.dl-unlock.visible { opacity: 1; }
+/* 报给后端的可点区域比按钮大一圈（见 reportHitRegion），这一圈也要点得到，否则点了既不解锁也不穿透 */
+.dl-unlock::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
+
+/* 有的 Linux 桌面读不到光标位置，后端没法告诉页面光标移进来了：移到按钮上时自己显示 */
+.dl-unlock.visible,
+.dl-unlock:hover { opacity: 1; }
 
 .dl-resize { position: absolute; z-index: 2; }
 .dl-resize-n, .dl-resize-s { left: 12px; right: 12px; height: 6px; cursor: ns-resize; }

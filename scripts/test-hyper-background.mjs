@@ -4,7 +4,7 @@ import * as vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import ts from 'typescript'
 
-const componentSource = await readFile(new URL('../src/components/HyperBackground.vue', import.meta.url), 'utf8')
+const componentSource = await readFile(new URL('../src/components/background/HyperBackground.vue', import.meta.url), 'utf8')
 const script = compileScript(parse(componentSource).descriptor, { id: 'hyper-background-test', genDefaultAs: 'component' })
 const compile = source => ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
@@ -38,8 +38,12 @@ function mount(overrides = {}, { hidden = false, dpr = 1, softwareRenderer = fal
   const requestAnimationFrame = callback => { frames.set(++nextFrame, callback); return nextFrame }
   const cancelAnimationFrame = id => frames.delete(id)
   const frameLoop = {}
-  new Function('exports', 'requestAnimationFrame', 'cancelAnimationFrame', frameLoopCode)(
-    frameLoop, requestAnimationFrame, cancelAnimationFrame,
+  const frameLoopRequire = name => {
+    if (name === './logger') return { createLogger: () => ({ error: (...args) => console.error(...args) }) }
+    throw new Error(`unexpected dependency: ${name}`)
+  }
+  new Function('require', 'exports', 'requestAnimationFrame', 'cancelAnimationFrame', frameLoopCode)(
+    frameLoopRequire, frameLoop, requestAnimationFrame, cancelAnimationFrame,
   )
   const props = vue.reactive({ playing: true, lowPerformance: false, suspended: false, ...overrides })
   if (props.lowPerformance) frameLoop.setFrameInterval(1000 / 30)
@@ -69,10 +73,15 @@ function mount(overrides = {}, { hidden = false, dpr = 1, softwareRenderer = fal
       draws.push({ now, width, height })
     },
   }
-  canvas.getContext = type => { assert.equal(type, 'webgl'); return gl }
+  let contextOptions = null
+  canvas.getContext = (type, options) => { assert.equal(type, 'webgl'); contextOptions = options; return gl }
+  // 画布首帧后的显示回调走原生 rAF（不进共享帧循环），单独排队由用例手动触发
+  const revealCallbacks = []
+  const requestRevealFrame = callback => { revealCallbacks.push(callback); return revealCallbacks.length }
   const dependencies = {
     vue,
     '@/utils/frameLoop': frameLoop,
+    '@/modules/layout/afterPageLeaves': { afterPageLeaves: release => release() },
     '@/utils/logger': { createLogger: () => ({ info: noop, warn: noop, error: noop }) },
     '@/shaders/hyperBackground': { hyperBackgroundVertexShader: '', hyperBackgroundFragmentShader: '' },
   }
@@ -81,13 +90,14 @@ function mount(overrides = {}, { hidden = false, dpr = 1, softwareRenderer = fal
     observe() {}
     disconnect() { resizeCallback = undefined }
   }
-  const component = new Function('require', 'exports', 'document', 'window', 'performance', 'ResizeObserver', `${componentCode}\nreturn component`)(
+  const component = new Function('require', 'exports', 'document', 'window', 'performance', 'ResizeObserver', 'requestAnimationFrame', `${componentCode}\nreturn component`)(
     name => { assert.ok(name in dependencies, `unexpected dependency: ${name}`); return dependencies[name] },
-    {}, document, { devicePixelRatio: dpr }, { now: () => now }, ResizeObserver,
+    {}, document, { devicePixelRatio: dpr }, { now: () => now }, ResizeObserver, requestRevealFrame,
   )
   const setup = component.setup
+  let state = null
   component.setup = (input, context) => {
-    const state = setup(input, context)
+    state = setup(input, context)
     state.canvas.value = canvas
     return () => null
   }
@@ -96,6 +106,9 @@ function mount(overrides = {}, { hidden = false, dpr = 1, softwareRenderer = fal
   return {
     props, draws, document, canvas, canvasSizes,
     get pendingFrames() { return frames.size },
+    get ready() { return state.firstFrameReady.value },
+    get contextOptions() { return contextOptions },
+    flushReveal() { for (const callback of revealCallbacks.splice(0)) callback() },
     frame(elapsed = 1000 / 60) {
       now += elapsed
       for (const [id, callback] of [...frames]) if (frames.delete(id)) callback(now)
@@ -210,10 +223,20 @@ await test('hidden windows cancel frames and restore one loop after a long gap',
   assert.equal(r.canvas.listenerCount(), 0)
 })
 
+for (const dpr of [1.25, 2, 3]) {
+  await test(`the background renders one pixel per CSS pixel on a ${dpr}x display`, () => {
+    const r = mount({}, { dpr })
+    try {
+      assert.deepEqual(r.draws[0], { now: 1000, width: 1280, height: 720 })
+    } finally { r.dispose() }
+  })
+}
+
 await test('fractional scaling does not clear and reallocate the canvas on every frame', () => {
-  const r = mount({}, { dpr: 1.25 })
+  // 页面缩到 67% 时宽高都带小数，画布尺寸要取整
+  const r = mount({}, { dpr: 0.67 })
   try {
-    assert.deepEqual(r.draws[0], { now: 1000, width: 1600, height: 900 })
+    assert.deepEqual(r.draws[0], { now: 1000, width: 858, height: 482 })
     const initialResizes = r.canvasSizes.length
     for (let index = 0; index < 60; index++) r.frame()
     assert.equal(r.canvasSizes.length, initialResizes)
@@ -228,6 +251,21 @@ await test('context loss stops rendering and restoring a paused canvas paints it
     r.canvas.dispatch('webglcontextrestored')
     assert.equal(r.draws.length, 2)
     assert.equal(r.pendingFrames, 0)
+  } finally { r.dispose() }
+})
+
+await test('the canvas stays hidden until its first frame is presented, and again after context loss', () => {
+  const r = mount()
+  try {
+    // 着色器输出预乘颜色，上下文必须按预乘声明，否则部分驱动首帧合成异常（A 卡打开播放页闪一下）
+    assert.equal(r.contextOptions.premultipliedAlpha, true)
+    assert.equal(r.draws.length, 1, 'the first frame is drawn on mount')
+    assert.equal(r.ready, false, 'the drawn frame is not shown before it has been presented')
+    r.flushReveal()
+    assert.equal(r.ready, true)
+    assert.equal(r.pendingFrames, 1, 'revealing does not add frames to the shared loop')
+    r.canvas.dispatch('webglcontextlost')
+    assert.equal(r.ready, false, 'a lost context hides the empty buffer')
   } finally { r.dispose() }
 })
 

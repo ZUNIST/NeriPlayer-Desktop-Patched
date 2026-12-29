@@ -4,9 +4,9 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@tauri-apps/api/core'
 import { normalizeTrack, usePlayerStore, type TrackInfo } from '@/stores/player'
+import { useBiliVideoPartsStore } from '@/stores/biliVideoParts'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
-import ContextMenu from '@/components/ui/ContextMenu.vue'
-import { neteaseSongArtists } from '@/modules/library/artistNavigation'
+import ModContextMenu from '@/components/mods/app/ModContextMenu.vue'
 import LocateTrackFab from '@/components/LocateTrackFab.vue'
 import { useLocateCurrentTrack } from '@/composables/useLocateCurrentTrack'
 import { useIncrementalList } from '@/composables/useIncrementalList'
@@ -17,6 +17,7 @@ import {
   type ContextMenuActionItem,
   type ContextMenuItem,
 } from '@/utils/contextMenu'
+import { asArray, dig } from '@/utils/json'
 import { createLogger } from '@/utils/logger'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
 
@@ -25,6 +26,7 @@ const log = createLogger('favorite-playlist-view')
 const route = useRoute()
 const router = useRouter()
 const player = usePlayerStore()
+const biliParts = useBiliVideoPartsStore()
 const { onTrackClick, onTrackDoubleClick } = useTrackActivation()
 const { t } = useI18n()
 
@@ -50,20 +52,20 @@ async function load() {
   loading.value = true
   loadFailed.value = false
   try {
-    const raw = await invoke<any[]>('list_favorite_playlists')
-    const found = (raw || []).find((item: any) => String(item?.id ?? '') === favoriteId.value)
+    const raw = await invoke<unknown>('list_favorite_playlists')
+    const found = asArray(raw).find(item => String(dig(item, 'id') ?? '') === favoriteId.value)
     if (!found) {
       tracks.value = []
       return
     }
-    name.value = found.name ?? ''
-    source.value = found.source ?? ''
-    coverUrl.value = found.coverUrl ?? found.cover_url ?? ''
+    name.value = String(dig(found, 'name') ?? '')
+    source.value = String(dig(found, 'source') ?? '')
+    coverUrl.value = String(dig(found, 'coverUrl') ?? dig(found, 'cover_url') ?? '')
     // 收藏项的曲目随同步数据一起落地，这里不需要再打平台接口，
     // 断网或平台接口异常时也能正常打开
     // tracks 由后端从同步内部模型转换而来 (id/title/coverUrl 可直接播放), songs 是原始同步数据
-    tracks.value = (found.tracks || found.songs || [])
-      .map(normalizeTrack)
+    tracks.value = asArray(dig(found, 'tracks') || dig(found, 'songs'))
+      .map(item => normalizeTrack(item))
       .filter((track: TrackInfo) => !!track.id && !!track.title)
   } catch (e) {
     log.error('load favorite playlist failed:', e)
@@ -75,15 +77,19 @@ async function load() {
 }
 
 function playAll() {
-  if (tracks.value.length) player.playAll(tracks.value)
+  if (tracks.value.length) player.playAll(tracks.value.map(track => ({ ...track })))
 }
 
 function shufflePlay() {
-  if (tracks.value.length) player.shufflePlay(tracks.value)
+  if (tracks.value.length) player.shufflePlay(tracks.value.map(track => ({ ...track })))
 }
 
 function playTrack(index: number) {
-  player.playAll(tracks.value, tracks.value[index]?.id)
+  const playlistTracks = tracks.value
+  const track = playlistTracks[index]
+  if (!track) return
+  // 播放解析会在队列里记录实际播出的 CID
+  void biliParts.request(track, () => player.playAll(playlistTracks.map(item => ({ ...item })), track.id, track.playlistKey))
 }
 
 // 行上右键：光标处弹出（对齐其它列表页）
@@ -104,70 +110,6 @@ function closeTrackMenu() {
 
 const { downloadMenuItem, downloadFromMenu } = useTrackDownloadMenu(() => trackMenu.value.track, closeTrackMenu)
 
-
-function neteaseSongIdOf(track: TrackInfo): number | null {
-  const match = /^netease:(\d+)$/.exec(track.id)
-  return match ? Number(match[1]) : null
-}
-
-function isNeteaseTrack(track: TrackInfo): boolean {
-  return neteaseSongIdOf(track) !== null
-}
-
-/// 曲目行歌手名：单歌手直接跳转，多歌手弹菜单。
-/// 这里的曲目来自数据库，没有预存歌手 id，点开时查一次歌曲详情。
-async function openTrackArtistMenu(event: MouseEvent, track: TrackInfo) {
-  const songId = neteaseSongIdOf(track)
-  if (!songId) return
-  try {
-    const detail = await invoke('get_netease_song_detail', { songId })
-    const artists = neteaseSongArtists(detail, songId)
-    if (artists.length === 0) return
-    if (artists.length === 1) {
-      router.push({ name: 'netease-artist', params: { id: artists[0].id } })
-      return
-    }
-    artistMenu.value = {
-      show: true,
-      x: event.clientX,
-      y: event.clientY,
-      items: artists.map(artist =>
-        createContextMenuItem(artist.name, { id: String(artist.id), icon: 'person' }),
-      ),
-    }
-  } catch (e) {
-    log.error('open track artist failed:', e)
-  }
-}
-
-function handleArtistMenuClick(item: ContextMenuActionItem) {
-  artistMenu.value.show = false
-  const id = Number(item.id)
-  if (Number.isSafeInteger(id) && id > 0) {
-    router.push({ name: 'netease-artist', params: { id } })
-  }
-}
-
-/// 曲目行专辑名：点击时取一次详情拿专辑 id
-async function openTrackAlbum(track: TrackInfo) {
-  const songId = neteaseSongIdOf(track)
-  if (!songId) return
-  try {
-    const detail = await invoke<any>('get_netease_song_detail', { songId })
-    const song = (detail?.songs || []).find((item: any) => Number(item?.id) === songId)
-    const albumId = Number(song?.al?.id)
-    if (Number.isSafeInteger(albumId) && albumId > 0) {
-      router.push({ name: 'netease-album', params: { id: albumId } })
-    }
-  } catch (e) {
-    log.error('open track album failed:', e)
-  }
-}
-
-/// 多歌手选择菜单（点曲目行的歌手名时弹出）
-const artistMenu = ref<{ show: boolean; x: number; y: number; items: ContextMenuItem[] }>({
-  show: false, x: 0, y: 0, items: [],
-})
 const trackMenuItems = computed<ContextMenuItem[]>(() => [
   createContextMenuItem(t('player.play_next'), { id: 'play-next', icon: 'queue_play_next' }),
   createContextMenuItem(t('player.add_to_queue'), { id: 'add-to-queue', icon: 'add_to_queue' }),
@@ -179,10 +121,10 @@ function handleTrackMenuClick(item: ContextMenuActionItem) {
   if (!track) return
   switch (item.id) {
     case 'play-next':
-      player.addToQueueNext(track)
+      player.addToQueueNext({ ...track })
       break
     case 'add-to-queue':
-      player.addToQueueEnd(track)
+      player.addToQueueEnd({ ...track })
       break
     case 'download':
       void downloadFromMenu()
@@ -213,7 +155,7 @@ onMounted(load)
 
 <template>
   <div ref="viewRef" class="detail-view" @scroll="onTrackListScroll">
-    <div class="detail-header">
+    <div class="detail-header" data-tauri-drag-region>
       <button class="back-btn" @click="router.back()">
         <span class="material-symbols-rounded">arrow_back</span>
       </button>
@@ -283,21 +225,7 @@ onMounted(load)
           </div>
           <div class="track-info">
             <div class="track-title">{{ track.title }}</div>
-            <div class="track-meta">
-              <span
-                class="meta-link"
-                :class="{ 'meta-link--static': !isNeteaseTrack(track) }"
-                @click.stop="openTrackArtistMenu($event, track)"
-              >{{ track.artist }}</span>
-              <template v-if="track.album">
-                <span class="meta-sep"> · </span>
-                <span
-                  class="meta-link"
-                  :class="{ 'meta-link--static': !isNeteaseTrack(track) }"
-                  @click.stop="openTrackAlbum(track)"
-                >{{ track.album }}</span>
-              </template>
-            </div>
+            <div class="track-meta">{{ track.artist }}</div>
           </div>
           <div class="track-duration">{{ formatDuration(track.durationMs) }}</div>
         </div>
@@ -310,24 +238,15 @@ onMounted(load)
       @click="locateCurrentTrack"
     />
 
-    <ContextMenu
+    <ModContextMenu
       :open="trackMenu.show"
       :x="trackMenu.x"
       :y="trackMenu.y"
       :items="trackMenuItems"
+      :track="trackMenu.track"
       @update:open="(value: boolean) => { if (!value) closeTrackMenu() }"
       @click="handleTrackMenuClick"
     />
-
-    <ContextMenu
-      :open="artistMenu.show"
-      :x="artistMenu.x"
-      :y="artistMenu.y"
-      :items="artistMenu.items"
-      @update:open="artistMenu.show = $event"
-      @click="handleArtistMenuClick"
-    />
-
   </div>
 </template>
 
@@ -346,7 +265,7 @@ onMounted(load)
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-size: var(--fs-13);
   color: var(--md-on-surface-variant);
   margin-bottom: 16px;
 
@@ -367,7 +286,7 @@ onMounted(load)
   height: 40px;
   padding: 0 20px;
   border-radius: var(--radius-full);
-  font-size: 14px;
+  font-size: var(--fs-14);
   font-weight: 500;
   transition:
     background var(--duration-short) var(--easing-standard, ease),
@@ -400,32 +319,12 @@ onMounted(load)
   color: var(--md-on-surface-variant);
 
   .material-symbols-rounded { font-size: 44px; opacity: 0.4; }
-  p { font-size: 14px; opacity: 0.7; }
+  p { font-size: var(--fs-14); opacity: 0.7; }
 }
 
 .spinning { animation: fav-spin 1s linear infinite; }
 
 @keyframes fav-spin {
   to { transform: rotate(360deg); }
-}
-
-/* 曲目行的歌手/专辑：有歌曲 id 才可点 */
-.meta-link {
-  cursor: pointer;
-  transition: color var(--duration-short);
-
-  &:hover {
-    color: var(--md-primary);
-    text-decoration: underline;
-  }
-
-  &.meta-link--static {
-    cursor: inherit;
-    pointer-events: none;
-  }
-}
-
-.meta-sep {
-  white-space: pre;
 }
 </style>

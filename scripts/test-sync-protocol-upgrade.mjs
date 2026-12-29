@@ -10,8 +10,8 @@ const compiled = ts.transpileModule(source, {
 }).outputText
 const calls = []
 const challenges = {
-  github: { backend: 'github', target: 'owner/repo', fingerprint: 'a'.repeat(64), sourceProtocol: 3, targetProtocol: 4 },
-  webdav: { backend: 'webdav', target: 'https://example.test/backup/', fingerprint: 'b'.repeat(64), sourceProtocol: 0, targetProtocol: 4 },
+  github: { backend: 'github', target: 'owner/repo', fingerprint: 'a'.repeat(64), sourceProtocol: 3, targetProtocol: 5 },
+  webdav: { backend: 'webdav', target: 'https://example.test/backup/', fingerprint: 'b'.repeat(64), sourceProtocol: 0, targetProtocol: 5 },
 }
 const approved = new Set()
 const queuedResponses = new Map()
@@ -54,7 +54,12 @@ const historyApplications = []
 const historyCommits = []
 const lyricOffsetReplacements = []
 const biliSkipReplacements = []
+let dislikedArtistReloads = 0
 let historyOutcome = 'applied'
+const jsonUtil = {}
+new Function('exports', ts.transpileModule(await readFile(new URL('../src/utils/json.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(jsonUtil)
 const mocks = {
   pinia, vue,
   '@tauri-apps/api/core': { invoke },
@@ -74,10 +79,13 @@ const mocks = {
   }) },
   './lyricOffset': { useLyricOffsetStore: () => ({ replaceFromSync: map => lyricOffsetReplacements.push(map) }) },
   './biliVideoSkip': { useBiliVideoSkipStore: () => ({ replaceFromSync: rules => biliSkipReplacements.push(rules) }) },
+  './heartbeat/dislikedArtists': { useDislikedArtistsStore: () => ({ async reload() { dislikedArtistReloads++ } }) },
   './settings': { useSettingsStore: () => ({ applySnapshot() {} }) },
   './auth': { useAuthStore: () => ({ async checkStatus() {}, notifyAuthChanged() {} }) },
   '@/i18n': { __esModule: true, default: { global: { t: key => key } }, setLocale() {} },
+  '@/utils/json': jsonUtil,
   '@/utils/logger': { createLogger: () => ({ error() {} }) },
+  '@/modules/persistence/pageWork': { runPageWork: work => work() },
 }
 const exports = {}
 new Function('require', 'exports', compiled)(name => {
@@ -88,7 +96,12 @@ const { parseSyncProtocolUpgrade, useSyncStore } = exports
 assert.deepEqual(parseSyncProtocolUpgrade(`SYNC_PROTOCOL_UPGRADE_REQUIRED:${JSON.stringify(challenges.github)}`), challenges.github)
 assert.equal(parseSyncProtocolUpgrade('ordinary failure'), null)
 assert.equal(parseSyncProtocolUpgrade('SYNC_PROTOCOL_UPGRADE_REQUIRED:{invalid'), null)
-for (const patch of [{ backend: 'unknown' }, { fingerprint: 'invalid' }, { sourceProtocol: 4 }, { targetProtocol: 5 }, { target: '' }]) {
+for (const patch of [{ sourceProtocol: 0 }, { sourceProtocol: 4 }]) {
+  const challenge = { ...challenges.github, ...patch }
+  assert.deepEqual(parseSyncProtocolUpgrade(`SYNC_PROTOCOL_UPGRADE_REQUIRED:${JSON.stringify(challenge)}`), challenge)
+}
+for (const patch of [{ backend: 'unknown' }, { fingerprint: 'invalid' }, { sourceProtocol: 5 },
+  { sourceProtocol: 1 }, { targetProtocol: 4 }, { targetProtocol: 6 }, { target: '' }]) {
   assert.equal(parseSyncProtocolUpgrade(`SYNC_PROTOCOL_UPGRADE_REQUIRED:${JSON.stringify({ ...challenges.github, ...patch })}`), null)
 }
 pinia.setActivePinia(pinia.createPinia())
@@ -729,6 +742,38 @@ await regression('a failed upgrade approval stays inline and hides server detail
   assert.equal(exports.describeUpgradeFailure('WEBDAV_AUTH_FAILED'), 'settings.webdav_auth_failed')
 })
 
+await regression('a remote that changed while confirming must be confirmed again', async current => {
+  approved.delete('github')
+  await current.syncGitHub()
+  const changed = { ...challenges.github, fingerprint: 'c'.repeat(64), sourceProtocol: 4 }
+  const approval = delayInvoke('approve_sync_protocol_upgrade')
+  const before = calls.filter(call => call.command === 'sync_github').length
+  const pending = current.approveProtocolUpgrade(true)
+  approval.reject(`SYNC_PROTOCOL_UPGRADE_REQUIRED:${JSON.stringify(changed)}`)
+  await pending
+  assert.deepEqual(current.pendingProtocolUpgrade, changed)
+  assert.equal(current.upgradeError, 'settings.sync_upgrade_remote_changed')
+  assert.equal(calls.filter(call => call.command === 'sync_github').length, before, 'nothing may sync on the old confirmation')
+  await current.approveProtocolUpgrade(true)
+  assert.equal(current.pendingProtocolUpgrade, null)
+})
+
+await regression('postponing one upgrade shows the other and keeps automatic sync paused', async current => {
+  approved.clear()
+  await current.loadConfigs()
+  await current.syncAuto()
+  assert.equal(current.pendingProtocolUpgrade.backend, 'github')
+  current.postponeProtocolUpgrade()
+  assert.equal(current.pendingProtocolUpgrade.backend, 'webdav')
+  current.postponeProtocolUpgrade()
+  assert.equal(current.pendingProtocolUpgrade, null)
+  const before = calls.length
+  await current.syncAuto()
+  assert.equal(calls.length, before, 'a postponed upgrade must not let automatic sync through')
+  await current.syncGitHub()
+  assert.equal(current.pendingProtocolUpgrade.backend, 'github', 'a manual sync asks again')
+})
+
 assert.deepEqual(exports.parseSyncFailure('WEBDAV_DIRECTORY_NOT_FOUND'), { code: 'WEBDAV_DIRECTORY_NOT_FOUND' })
 assert.deepEqual(exports.parseSyncFailure('WEBDAV_NOT_DIRECTORY'), { code: 'WEBDAV_NOT_DIRECTORY' })
 
@@ -808,6 +853,19 @@ await regression('both sync backends refresh Bili skip rules including empty sna
   webdav.resolve({ success: true, message: 'Sync complete', biliVideoSkipRules: [] })
   await second
   assert.deepEqual(biliSkipReplacements, [rules, []])
+})
+
+await regression('both sync backends reload the disliked artists marked on other devices', async current => {
+  dislikedArtistReloads = 0
+  const github = delayInvoke('sync_github')
+  const first = current.syncGitHub(true)
+  github.resolve({ success: true, message: 'Sync complete' })
+  await first
+  const webdav = delayInvoke('sync_webdav')
+  const second = current.syncWebDav(true)
+  webdav.resolve({ success: true, message: 'Sync complete' })
+  await second
+  assert.equal(dislikedArtistReloads, 2)
 })
 
 console.log(`test-sync-protocol-upgrade: existing approval checks and ${cases - failures.length}/${cases} delayed-response regressions passed`)

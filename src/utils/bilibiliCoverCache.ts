@@ -1,3 +1,5 @@
+import { isBackendCover, serverCoverDisplayUrl } from './cover/serverCover'
+
 const BILIBILI_IMAGE_DOMAINS = ['hdslb.com', 'biliimg.com'] as const
 const PROXIED_COVER_IMAGE_DOMAINS = [
   ...BILIBILI_IMAGE_DOMAINS,
@@ -21,11 +23,6 @@ interface CoverCacheEntry {
   expiresAt: number
 }
 
-interface PendingCoverRequest {
-  generation: number
-  promise: Promise<string>
-}
-
 export interface BilibiliCoverCacheOptions {
   maxEntries?: number
   maxDataUrlChars?: number
@@ -44,6 +41,33 @@ export function normalizeCoverUrlForDisplay(rawUrl: string): string {
   return trimmed
 }
 
+/** macOS 10.15 自带的 WebKit 不认 WebP，封面会全部空白；replaceChildren 与 WebP 都是 Safari 14 加入的 */
+const THUMBNAIL_FORMAT = typeof Element === 'undefined' || 'replaceChildren' in Element.prototype ? 'webp' : 'jpg'
+
+/**
+ * B 站图床按显示尺寸取缩略图：拼上 @{w}w_{h}h_1c.webp，替换已有的 @ 处理参数并保留 query 与 hash；
+ * 其它来源原样返回（对齐 Android buildBiliThumbnailUrl）
+ */
+export function buildBiliThumbnailUrl(rawUrl: string, width: number, height: number): string {
+  const w = Math.round(width)
+  const h = Math.round(height)
+  if (!rawUrl.trim() || !(w > 0) || !(h > 0)) return rawUrl
+  const normalized = normalizeCoverUrlForDisplay(rawUrl)
+  let host: string
+  try {
+    host = new URL(normalized).hostname
+  } catch {
+    return rawUrl
+  }
+  if (!isAllowedImageHost(host, BILIBILI_IMAGE_DOMAINS)) return rawUrl
+  const suffixStart = normalized.search(/[?#]/)
+  const pathEnd = suffixStart >= 0 ? suffixStart : normalized.length
+  const path = normalized.slice(0, pathEnd)
+  const operationStart = path.lastIndexOf('@')
+  const source = operationStart > path.lastIndexOf('/') ? path.slice(0, operationStart) : path
+  return `${source}@${w}w_${h}h_1c.${THUMBNAIL_FORMAT}${normalized.slice(pathEnd)}`
+}
+
 export function normalizeBilibiliCoverUrl(rawUrl: string): string {
   const normalized = normalizeProxiedCoverUrl(rawUrl)
   if (!normalized) return ''
@@ -51,12 +75,15 @@ export function normalizeBilibiliCoverUrl(rawUrl: string): string {
   return isAllowedImageHost(url.hostname, BILIBILI_IMAGE_DOMAINS) ? normalized : ''
 }
 
+/** 交给后端代取的封面地址；音乐服务器的封面要保留账号标记，也不能把 http 升成 https */
 export function normalizeProxiedCoverUrl(rawUrl: string): string {
   const trimmed = normalizeCoverUrlForDisplay(rawUrl)
-  if (!trimmed) return ''
+  return !trimmed || isBackendCover(trimmed) ? trimmed : platformCoverUrl(trimmed)
+}
 
+function platformCoverUrl(address: string): string {
   try {
-    const url = new URL(trimmed)
+    const url = new URL(address)
     if (url.protocol === 'http:') url.protocol = 'https:'
     if (url.protocol !== 'https:' || url.username || url.password || url.port) return ''
     if (!isAllowedImageHost(url.hostname, PROXIED_COVER_IMAGE_DOMAINS)) return ''
@@ -68,6 +95,13 @@ export function normalizeProxiedCoverUrl(rawUrl: string): string {
   }
 }
 
+/** <img> 能直接加载的地址：音乐服务器走 neri-cover 协议，其余平台用原图床地址 */
+export function coverImageUrl(rawUrl: string): string {
+  return isBackendCover(rawUrl)
+    ? serverCoverDisplayUrl(rawUrl)
+    : normalizeProxiedCoverUrl(rawUrl) || normalizeCoverUrlForDisplay(rawUrl)
+}
+
 export function validateBilibiliCoverDataUrl(dataUrl: string): void {
   const match = DATA_URL_PATTERN.exec(dataUrl)
   if (!match || match[2].length === 0 || match[2].length % 4 === 1) {
@@ -77,8 +111,7 @@ export function validateBilibiliCoverDataUrl(dataUrl: string): void {
 
 export class BilibiliCoverCache {
   private readonly cache = new Map<string, CoverCacheEntry>()
-  private readonly pending = new Map<string, PendingCoverRequest>()
-  private readonly generations = new Map<string, number>()
+  private readonly pending = new Map<string, Promise<string>>()
   private readonly maxEntries: number
   private readonly maxDataUrlChars: number
   private readonly ttlMs: number
@@ -103,32 +136,29 @@ export class BilibiliCoverCache {
     const key = normalizeProxiedCoverUrl(rawUrl)
     if (!key) throw new Error('Cover URL is invalid')
 
-    if (options.forceRefresh) this.invalidateKey(key)
-    const generation = this.generationFor(key)
-
-    if (!options.forceRefresh) {
+    if (options.forceRefresh) {
+      this.deleteCached(key)
+    } else {
       const cached = this.readCached(key)
       if (cached) return cached
 
       const pending = this.pending.get(key)
-      if (pending?.generation === generation) return pending.promise
+      if (pending) return pending
     }
 
-    const promise = this.fetchCover(key, options.forceRefresh === true)
+    // 强制刷新会顶替在途请求；被顶替的结果只还给当初的调用方，不写缓存
+    const isLatest = () => this.pending.get(key) === request
+    const request: Promise<string> = this.fetchCover(key, options.forceRefresh === true)
       .then(async (dataUrl) => {
         validateBilibiliCoverDataUrl(dataUrl)
         await this.decodeCover(dataUrl)
-        if (this.generationFor(key) === generation) this.writeCached(key, dataUrl)
+        if (isLatest()) this.writeCached(key, dataUrl)
         return dataUrl
       })
-
-    const pendingRequest = { generation, promise }
-    this.pending.set(key, pendingRequest)
-    void promise.then(
-      () => this.clearPending(key, pendingRequest),
-      () => this.clearPending(key, pendingRequest),
-    )
-    return promise
+    this.pending.set(key, request)
+    const settle = () => { if (isLatest()) this.pending.delete(key) }
+    void request.then(settle, settle)
+    return request
   }
 
   peek(rawUrl: string): string {
@@ -185,19 +215,6 @@ export class BilibiliCoverCache {
     this.cache.delete(key)
   }
 
-  private invalidateKey(key: string): void {
-    this.deleteCached(key)
-    this.pending.delete(key)
-    this.generations.set(key, this.generationFor(key) + 1)
-  }
-
-  private generationFor(key: string): number {
-    return this.generations.get(key) ?? 0
-  }
-
-  private clearPending(key: string, request: PendingCoverRequest): void {
-    if (this.pending.get(key) === request) this.pending.delete(key)
-  }
 }
 
 function isAllowedImageHost(

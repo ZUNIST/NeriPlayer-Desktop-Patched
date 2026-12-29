@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
 
-use crate::error::{AppError, AppResult};
 use crate::webview_args::MainBrowserArgs;
+use neri_common::error::{AppError, AppResult};
 
 pub const WINDOW_LABEL: &str = "desktop-lyrics";
 const FRAME_EVENT: &str = "desktop-lyrics:frame";
@@ -35,6 +37,8 @@ const DEFAULT_HEIGHT: f64 = 180.0;
 const DEFAULT_BOTTOM_MARGIN: f64 = 72.0;
 /// 锁定时检测光标的间隔
 const LOCK_POLL: Duration = Duration::from_millis(80);
+/// 读不到光标位置的桌面上，锁定后解锁按钮先显示这么久
+const UNLOCK_HINT: Duration = Duration::from_secs(4);
 /// 拖动、缩放停下这么久后才把位置告诉主窗口保存
 const BOUNDS_SETTLE: Duration = Duration::from_millis(400);
 
@@ -99,7 +103,11 @@ fn invalid(message: &str) -> AppError {
 
 impl DesktopLyricsFrame {
     fn validate(&self) -> AppResult<()> {
-        if self.locale.as_deref().is_some_and(|locale| !["zh-CN", "zh-TW", "en", "ja"].contains(&locale)) {
+        if self
+            .locale
+            .as_deref()
+            .is_some_and(|locale| !["zh-CN", "zh-TW", "en", "ja"].contains(&locale))
+        {
             return Err(invalid("has an invalid locale"));
         }
         for (value, maximum) in [
@@ -114,7 +122,9 @@ impl DesktopLyricsFrame {
         if !(self.accent.is_empty()
             || (self.accent.len() == 7
                 && self.accent.starts_with('#')
-                && self.accent[1..].chars().all(|character| character.is_ascii_hexdigit())))
+                && self.accent[1..]
+                    .chars()
+                    .all(|character| character.is_ascii_hexdigit())))
         {
             return Err(invalid("has an invalid accent color"));
         }
@@ -129,13 +139,21 @@ impl DesktopLyricsFrame {
                 .iter()
                 .any(|text| text.len() > MAX_TEXT_BYTES)
                 || line.words.len() > MAX_LINE_WORDS
-                || line.words.iter().any(|word| word.text.len() > MAX_WORD_BYTES)
+                || line
+                    .words
+                    .iter()
+                    .any(|word| word.text.len() > MAX_WORD_BYTES)
             {
                 return Err(invalid("exceeds text limit"));
             }
-            let times = std::iter::once((line.start_ms, line.duration_ms))
-                .chain(line.words.iter().map(|word| (word.start_ms, word.duration_ms)));
-            if times.into_iter().any(|(start, duration)| !(0.0..=1e9).contains(&start) || !(0.0..=1e9).contains(&duration)) {
+            let times = std::iter::once((line.start_ms, line.duration_ms)).chain(
+                line.words
+                    .iter()
+                    .map(|word| (word.start_ms, word.duration_ms)),
+            );
+            if times.into_iter().any(|(start, duration)| {
+                !(0.0..=1e9).contains(&start) || !(0.0..=1e9).contains(&duration)
+            }) {
                 return Err(invalid("has an invalid time"));
             }
         }
@@ -182,7 +200,9 @@ pub struct HitRegion {
 
 impl HitRegion {
     fn valid(&self) -> bool {
-        [self.x, self.y, self.width, self.height].iter().all(|value| value.is_finite() && value.abs() <= 10_000.0)
+        [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite() && value.abs() <= 10_000.0)
             && self.width >= 0.0
             && self.height >= 0.0
     }
@@ -198,6 +218,17 @@ struct LockState {
     /// 每次加锁加一，旧的轮询任务据此退出
     generation: u64,
     hit_region: Option<HitRegion>,
+    /// 歌词页刚（重新）订阅：轮询任务下一轮把光标是否在窗口内再发一次。
+    /// 渲染进程崩溃后页面会重新加载，轮询任务还在、只在状态变化时发事件，
+    /// 新页面不知道光标已经在窗口里，解锁按钮会一直藏着
+    hover_resync: bool,
+}
+
+impl LockState {
+    /// 轮询任务每轮取一次；取走后清零
+    fn take_hover_resync(&mut self) -> bool {
+        std::mem::take(&mut self.hover_resync)
+    }
 }
 
 #[derive(Default)]
@@ -209,6 +240,12 @@ struct DesktopLyricsState {
 }
 
 impl DesktopLyricsState {
+    /// 歌词页挂载时先订阅事件、再取快照：这时让轮询任务补发一次悬停状态
+    fn page_snapshot(&mut self) -> DesktopLyricsFrame {
+        self.lock.hover_resync = true;
+        self.frame.clone()
+    }
+
     fn adopt(&mut self, session_id: String) {
         if self.session_id != session_id {
             self.frame = DesktopLyricsFrame::default();
@@ -296,27 +333,40 @@ fn overlap(bounds: LogicalBounds, area: WorkArea) -> f64 {
 
 /// 打开时放在哪：上次的位置还有三分之一以上落在某块屏幕的工作区内就沿用（拔掉显示器后
 /// 不会跑到屏幕外），否则放在主屏幕底部居中
-fn placement(saved: Option<LogicalBounds>, areas: &[WorkArea], primary: Option<WorkArea>) -> LogicalBounds {
+fn placement(
+    saved: Option<LogicalBounds>,
+    areas: &[WorkArea],
+    primary: Option<WorkArea>,
+) -> LogicalBounds {
     if let Some(saved) = saved.filter(|bounds| {
-        [bounds.x, bounds.y, bounds.width, bounds.height].iter().all(|value| value.is_finite())
+        [bounds.x, bounds.y, bounds.width, bounds.height]
+            .iter()
+            .all(|value| value.is_finite())
     }) {
         let saved = clamp_size(saved);
-        let visible = areas.iter().map(|area| overlap(saved, *area)).fold(0.0, f64::max);
+        let visible = areas
+            .iter()
+            .map(|area| overlap(saved, *area))
+            .fold(0.0, f64::max);
         if visible >= saved.width * saved.height / 3.0 {
             return saved;
         }
     }
-    let area = primary.or_else(|| areas.first().copied()).unwrap_or(WorkArea {
-        x: 0.0,
-        y: 0.0,
-        width: 1280.0,
-        height: 720.0,
-    });
+    let area = primary
+        .or_else(|| areas.first().copied())
+        .unwrap_or(WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+        });
     let width = DEFAULT_WIDTH.min(area.width * 0.8).max(MIN_WIDTH);
     let height = DEFAULT_HEIGHT;
     LogicalBounds {
         x: (area.x + (area.width - width) / 2.0).round(),
-        y: (area.y + area.height - height - DEFAULT_BOTTOM_MARGIN).max(area.y).round(),
+        y: (area.y + area.height - height - DEFAULT_BOTTOM_MARGIN)
+            .max(area.y)
+            .round(),
         width,
         height,
     }
@@ -354,7 +404,9 @@ fn report_bounds_when_settled(app: &AppHandle) {
         if bounds_generation().load(Ordering::Acquire) != generation {
             return;
         }
-        let Some(window) = app.get_webview_window(WINDOW_LABEL) else { return };
+        let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+            return;
+        };
         if window.is_minimized().unwrap_or(false) {
             return;
         }
@@ -369,7 +421,13 @@ fn create_lyrics_window_with_recovery<T>(
     recover_disconnect: bool,
 ) -> AppResult<T> {
     match create(false) {
-        Err(error) if recover_disconnect && error.to_string().to_ascii_lowercase().contains("0x80010108") => {
+        Err(error)
+            if recover_disconnect
+                && error
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("0x80010108") =>
+        {
             // 同目录的新环境仍会连接原浏览器进程，断连时改用固定的专用目录恢复一次
             log::warn!(target: "desktop-lyrics", "WebView2 disconnected; retrying with isolated browser data: {error}");
             let window = create(true)?;
@@ -401,13 +459,18 @@ fn build_lyrics_window(app: &AppHandle, place: LogicalBounds) -> AppResult<Webvi
             .focused(false)
             .visible(false);
             let builder = if isolated {
-                let directory = app.path().app_local_data_dir()
+                let directory = app
+                    .path()
+                    .app_local_data_dir()
                     .map_err(|error| AppError::Other(error.to_string()))?;
                 builder.data_directory(directory.join("desktop-lyrics-webview2"))
             } else {
                 builder
             };
-            builder.main_browser_args(app).build().map_err(|error| AppError::Other(error.to_string()))
+            builder
+                .main_browser_args(app)
+                .build()
+                .map_err(|error| AppError::Other(error.to_string()))
         },
         cfg!(windows),
     )
@@ -428,6 +491,7 @@ pub async fn open_desktop_lyrics(
     }
     if let Some(existing) = app.get_webview_window(WINDOW_LABEL) {
         snapshot().lock().adopt(session_id);
+        crate::startup::webview_failure::revive_if_dead(&existing);
         return existing
             .show()
             .map_err(|error| AppError::Other(error.to_string()));
@@ -436,7 +500,11 @@ pub async fn open_desktop_lyrics(
         .available_monitors()
         .map(|monitors| monitors.iter().map(work_area).collect::<Vec<_>>())
         .unwrap_or_default();
-    let primary = app.primary_monitor().ok().flatten().map(|monitor| work_area(&monitor));
+    let primary = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|monitor| work_area(&monitor));
     let place = placement(bounds, &areas, primary);
     let instance = uuid::Uuid::new_v4().to_string();
     {
@@ -449,6 +517,11 @@ pub async fn open_desktop_lyrics(
         log::error!(target: "desktop-lyrics", "window creation failed: {error}");
         error
     })?;
+    // 渲染进程崩溃时就地重新加载，不留一块透明的空白窗口
+    #[cfg(windows)]
+    crate::startup::webview_watch::install(&app, &lyrics_window);
+    #[cfg(target_os = "linux")]
+    crate::startup::webkit_watch::install(&app, &lyrics_window);
     let event_app = app.clone();
     lyrics_window.on_window_event(move |event| match event {
         WindowEvent::Destroyed => {
@@ -532,7 +605,7 @@ pub async fn publish_desktop_lyrics(
 #[tauri::command]
 pub fn get_desktop_lyrics_snapshot(window: WebviewWindow) -> AppResult<DesktopLyricsFrame> {
     require_reader(window.label())?;
-    Ok(snapshot().lock().frame.clone())
+    Ok(snapshot().lock().page_snapshot())
 }
 
 /// 锁定：窗口点击穿透；光标移进窗口时通知歌词窗口显示解锁按钮，落在按钮上时才接收点击
@@ -557,11 +630,15 @@ pub async fn set_desktop_lyrics_lock(
         state.lock.generation += 1;
         state.lock.generation
     };
-    let Some(lyrics) = app.get_webview_window(WINDOW_LABEL) else { return Ok(()) };
-    lyrics
-        .set_ignore_cursor_events(locked)
-        .map_err(|error| AppError::Other(error.to_string()))?;
-    let _ = app.emit_to(WINDOW_LABEL, LOCK_EVENT, serde_json::json!({"locked":locked}));
+    let Some(lyrics) = app.get_webview_window(WINDOW_LABEL) else {
+        return Ok(());
+    };
+    apply_click_through(&lyrics, locked)?;
+    let _ = app.emit_to(
+        WINDOW_LABEL,
+        LOCK_EVENT,
+        serde_json::json!({"locked":locked}),
+    );
     log::info!(target: "desktop-lyrics", "lock={locked}");
     if locked {
         tauri::async_runtime::spawn(poll_locked_cursor(app, generation));
@@ -569,20 +646,140 @@ pub async fn set_desktop_lyrics_lock(
     Ok(())
 }
 
+/// 锁定时让点击落到后面的窗口。Windows 和 macOS 只能整窗穿透，光标到了解锁按钮上再由轮询临时取消
+#[cfg(not(target_os = "linux"))]
+fn apply_click_through(window: &WebviewWindow, locked: bool) -> AppResult<()> {
+    window
+        .set_ignore_cursor_events(locked)
+        .map_err(|error| AppError::Other(error.to_string()))
+}
+
+/// Linux 上直接把可点区域设成解锁按钮那一块，不用知道光标在哪：Wayland 不告诉应用光标的全局位置，
+/// 经 XWayland 运行时光标停在别的窗口上也读不到。不走 `set_ignore_cursor_events`：窗口还没显示过时
+/// tao 会因为没有 GDK 窗口而 panic，带着锁定状态重新打开歌词就会让整个应用退出（tao#1409）
+#[cfg(target_os = "linux")]
+fn apply_click_through(window: &WebviewWindow, _locked: bool) -> AppResult<()> {
+    let target = window.clone();
+    window
+        .run_on_main_thread(move || {
+            // 到了主线程再读一次：加解锁和按钮移动几乎同时发生时，以最后的状态为准
+            let (locked, button) = {
+                let state = snapshot().lock();
+                (state.lock.locked, state.lock.hit_region)
+            };
+            linux_input_region::apply(&target, locked, button);
+        })
+        .map_err(|error| AppError::Other(error.to_string()))
+}
+
+#[cfg(target_os = "linux")]
+mod linux_input_region {
+    use gtk::cairo::{RectangleInt, Region};
+    use gtk::prelude::*;
+    use tauri::WebviewWindow;
+
+    use super::HitRegion;
+
+    /// 只在 GTK 主线程上调用。设在 GTK 控件上，窗口还没显示时由 GTK 记住，显示时生效
+    pub(super) fn apply(window: &WebviewWindow, locked: bool, button: Option<HitRegion>) {
+        let Ok(gtk_window) = window.gtk_window() else {
+            return;
+        };
+        if !locked {
+            gtk_window.input_shape_combine_region(None);
+            return;
+        }
+        // 页面坐标从 WebView 左上角算起，可点区域从窗口左上角算起，Wayland 的客户端边框会让两者错开
+        let origin = window
+            .default_vbox()
+            .map(|content| content.allocation())
+            .map_or((0, 0), |area| (area.x().max(0), area.y().max(0)));
+        let region = Region::create_rectangle(&clickable(button, origin));
+        gtk_window.input_shape_combine_region(Some(&region));
+    }
+
+    /// 页面还没报告按钮位置时也不能留空：空区域在一些合成器上等于没有设置，整个窗口都会挡住点击
+    fn clickable(button: Option<HitRegion>, origin: (i32, i32)) -> RectangleInt {
+        button.map_or_else(
+            || RectangleInt::new(0, 0, 1, 1),
+            |button| {
+                RectangleInt::new(
+                    origin.0 + button.x.floor() as i32,
+                    origin.1 + button.y.floor() as i32,
+                    button.width.ceil().max(1.0) as i32,
+                    button.height.ceil().max(1.0) as i32,
+                )
+            },
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_the_unlock_button_stays_clickable() {
+            let button = HitRegion {
+                x: 300.4,
+                y: 0.0,
+                width: 44.0,
+                height: 43.2,
+            };
+            let area = clickable(Some(button), (10, 6));
+            assert_eq!(
+                (area.x(), area.y(), area.width(), area.height()),
+                (310, 6, 44, 44)
+            );
+            let unknown = clickable(None, (10, 6));
+            assert_eq!((unknown.width(), unknown.height()), (1, 1));
+        }
+    }
+}
+
+/// 光标的全局位置读得到才能据此显示解锁按钮。Wayland 上读不到，经 XWayland 运行时
+/// 光标离开本应用的窗口后读到的是旧位置
+fn cursor_position_known() -> bool {
+    !cfg!(target_os = "linux") || std::env::var_os("WAYLAND_DISPLAY").is_none()
+}
+
+/// 读不到光标时没法在光标移进歌词时才显示解锁按钮：刚锁定时先亮出来，让人知道它在哪，
+/// 之后光标移到按钮上才显示（见歌词页的样式）
+async fn reveal_unlock_button(app: AppHandle, generation: u64) {
+    for inside in [true, false] {
+        let _ = app.emit_to(
+            WINDOW_LABEL,
+            HOVER_EVENT,
+            serde_json::json!({ "inside": inside }),
+        );
+        if inside {
+            tokio::time::sleep(UNLOCK_HINT).await;
+        }
+        let state = snapshot().lock();
+        if !state.lock.locked || state.lock.generation != generation {
+            break;
+        }
+    }
+}
+
 async fn poll_locked_cursor(app: AppHandle, generation: u64) {
+    if !cursor_position_known() {
+        return reveal_unlock_button(app, generation).await;
+    }
     let mut inside = false;
     let mut passthrough = true;
     let mut was_pressed = primary_button_pressed();
     loop {
         tokio::time::sleep(LOCK_POLL).await;
-        let region = {
-            let state = snapshot().lock();
+        let (region, resync) = {
+            let mut state = snapshot().lock();
             if !state.lock.locked || state.lock.generation != generation {
                 break;
             }
-            state.lock.hit_region
+            (state.lock.hit_region, state.lock.take_hover_resync())
         };
-        let Some(window) = app.get_webview_window(WINDOW_LABEL) else { break };
+        let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+            break;
+        };
         // WebView 从客户区原点开始布局，命中计算必须用 inner 坐标
         let (Ok(cursor), Ok(origin), Ok(size), Ok(scale)) = (
             app.cursor_position(),
@@ -594,14 +791,21 @@ async fn poll_locked_cursor(app: AppHandle, generation: u64) {
         };
         let x = cursor.x - f64::from(origin.x);
         let y = cursor.y - f64::from(origin.y);
-        let now_inside = x >= 0.0 && y >= 0.0 && x < f64::from(size.width) && y < f64::from(size.height);
-        if now_inside != inside {
+        let now_inside =
+            x >= 0.0 && y >= 0.0 && x < f64::from(size.width) && y < f64::from(size.height);
+        if now_inside != inside || resync {
             inside = now_inside;
-            let _ = app.emit_to(WINDOW_LABEL, HOVER_EVENT, serde_json::json!({"inside":inside}));
+            let _ = app.emit_to(
+                WINDOW_LABEL,
+                HOVER_EVENT,
+                serde_json::json!({"inside":inside}),
+            );
         }
         let scale = scale.max(0.1);
-        let on_button = now_inside && region.is_some_and(|region| region.contains(x / scale, y / scale));
-        if on_button == passthrough {
+        let on_button =
+            now_inside && region.is_some_and(|region| region.contains(x / scale, y / scale));
+        // Linux 上可点区域已经只剩按钮，不用跟着光标切换
+        if on_button == passthrough && !cfg!(target_os = "linux") {
             passthrough = !on_button;
             let _ = window.set_ignore_cursor_events(passthrough);
         }
@@ -617,10 +821,16 @@ async fn poll_locked_cursor(app: AppHandle, generation: u64) {
 
 #[cfg(windows)]
 fn primary_button_pressed() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
     // GetAsyncKeyState 读的是物理按键：左右键互换时主键是物理右键
-    let key = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON } else { VK_LBUTTON };
+    let key = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        VK_RBUTTON
+    } else {
+        VK_LBUTTON
+    };
     let state = unsafe { GetAsyncKeyState(i32::from(key)) };
     state < 0
 }
@@ -632,29 +842,40 @@ fn primary_button_pressed() -> bool {
 
 /// 歌词窗口报告锁定时可点的解锁按钮位置
 #[tauri::command]
-pub fn desktop_lyrics_hit_region(window: WebviewWindow, region: Option<HitRegion>) -> AppResult<()> {
+pub fn desktop_lyrics_hit_region(
+    window: WebviewWindow,
+    region: Option<HitRegion>,
+) -> AppResult<()> {
     require_lyrics(window.label())?;
     if region.is_some_and(|region| !region.valid()) {
         return Err(AppError::Other("Invalid desktop lyrics hit region".into()));
     }
-    snapshot().lock().lock.hit_region = region;
+    let locked = {
+        let mut state = snapshot().lock();
+        state.lock.hit_region = region;
+        state.lock.locked
+    };
+    // 按钮随窗口大小移动，可点区域跟着更新
+    if cfg!(target_os = "linux") && locked {
+        apply_click_through(&window, locked)?;
+    }
     Ok(())
 }
 
 /// 歌词窗口工具栏的操作转给主窗口执行；歌词窗口自己不碰播放状态
 #[tauri::command]
-pub fn desktop_lyrics_action(app: AppHandle, window: WebviewWindow, action: String) -> AppResult<()> {
+pub fn desktop_lyrics_action(
+    app: AppHandle,
+    window: WebviewWindow,
+    action: String,
+) -> AppResult<()> {
     require_lyrics(window.label())?;
     if !ACTIONS.contains(&action.as_str()) {
         return Err(AppError::Other("Unknown desktop lyrics action".into()));
     }
     if action == "open-settings" {
-        // 主窗口可能最小化或在托盘里，前端没有恢复窗口的权限，这里直接拉起来
-        if let Some(main) = app.get_webview_window("main") {
-            let _ = main.unminimize();
-            let _ = main.show();
-            let _ = main.set_focus();
-        }
+        // 主窗口可能最小化或在托盘里，走托盘的显示流程才会一并恢复页面渲染
+        super::tray_cmd::show_main_window(&app);
     }
     app.emit_to("main", ACTION_EVENT, serde_json::json!({"action":action}))
         .map_err(|error| AppError::Other(error.to_string()))
@@ -726,7 +947,10 @@ mod tests {
             },
             true,
         );
-        assert_eq!(result.unwrap_err().to_string(), "isolated browser creation failed");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "isolated browser creation failed"
+        );
         assert_eq!(attempts, [false, true]);
     }
 
@@ -763,8 +987,24 @@ mod tests {
     }
 
     #[test]
+    fn a_reloaded_page_gets_the_hover_state_again() {
+        let mut state = DesktopLyricsState::default();
+        state.lock.locked = true;
+        assert!(
+            !state.lock.take_hover_resync(),
+            "没有页面重新订阅时只在变化时通知"
+        );
+        let _ = state.page_snapshot();
+        assert!(state.lock.take_hover_resync(), "页面取快照后补发一次");
+        assert!(!state.lock.take_hover_resync(), "只补发一次");
+    }
+
+    #[test]
     fn closing_the_window_stops_the_lock_poll() {
-        let mut state = DesktopLyricsState { window_instance: "native".into(), ..Default::default() };
+        let mut state = DesktopLyricsState {
+            window_instance: "native".into(),
+            ..Default::default()
+        };
         state.lock.locked = true;
         state.lock.generation = 4;
         state.retire("native");
@@ -780,18 +1020,49 @@ mod tests {
     }
 
     fn frame_with_line(line: DesktopLyricsLine) -> DesktopLyricsFrame {
-        DesktopLyricsFrame { rate: 1.0, lines: vec![line], ..Default::default() }
+        DesktopLyricsFrame {
+            rate: 1.0,
+            lines: vec![line],
+            ..Default::default()
+        }
     }
 
     #[test]
     fn frame_is_bounded_by_utf8_bytes_counts_and_serialized_size() {
-        let line = DesktopLyricsLine { text: "词".repeat(341), ..Default::default() };
+        let line = DesktopLyricsLine {
+            text: "词".repeat(341),
+            ..Default::default()
+        };
         assert!(frame_with_line(line.clone()).validate().is_ok());
-        assert!(frame_with_line(DesktopLyricsLine { text: "词".repeat(342), ..line.clone() }).validate().is_err());
-        let words = vec![DesktopLyricsWord { text: "字".into(), ..Default::default() }; MAX_LINE_WORDS + 1];
-        assert!(frame_with_line(DesktopLyricsLine { words, ..Default::default() }).validate().is_err());
-        let long_word = vec![DesktopLyricsWord { text: "x".repeat(MAX_WORD_BYTES + 1), ..Default::default() }];
-        assert!(frame_with_line(DesktopLyricsLine { words: long_word, ..Default::default() }).validate().is_err());
+        assert!(frame_with_line(DesktopLyricsLine {
+            text: "词".repeat(342),
+            ..line.clone()
+        })
+        .validate()
+        .is_err());
+        let words = vec![
+            DesktopLyricsWord {
+                text: "字".into(),
+                ..Default::default()
+            };
+            MAX_LINE_WORDS + 1
+        ];
+        assert!(frame_with_line(DesktopLyricsLine {
+            words,
+            ..Default::default()
+        })
+        .validate()
+        .is_err());
+        let long_word = vec![DesktopLyricsWord {
+            text: "x".repeat(MAX_WORD_BYTES + 1),
+            ..Default::default()
+        }];
+        assert!(frame_with_line(DesktopLyricsLine {
+            words: long_word,
+            ..Default::default()
+        })
+        .validate()
+        .is_err());
         let mut too_many = frame_with_line(DesktopLyricsLine::default());
         too_many.lines = vec![DesktopLyricsLine::default(); MAX_FRAME_LINES + 1];
         assert!(too_many.validate().is_err());
@@ -799,7 +1070,10 @@ mod tests {
 
     #[test]
     fn frame_rejects_bad_times_rates_accents_and_styles() {
-        let negative = DesktopLyricsLine { start_ms: -1.0, ..Default::default() };
+        let negative = DesktopLyricsLine {
+            start_ms: -1.0,
+            ..Default::default()
+        };
         assert!(frame_with_line(negative).validate().is_err());
         let mut frame = frame_with_line(DesktopLyricsLine::default());
         frame.rate = 0.0;
@@ -839,7 +1113,8 @@ mod tests {
 
     #[test]
     fn frame_preserves_a_frozen_clock_without_pausing_playback() {
-        let mut value = serde_json::to_value(frame_with_line(DesktopLyricsLine::default())).unwrap();
+        let mut value =
+            serde_json::to_value(frame_with_line(DesktopLyricsLine::default())).unwrap();
         value["isPlaying"] = serde_json::json!(true);
         value["clockRunning"] = serde_json::json!(false);
         let frame: DesktopLyricsFrame = serde_json::from_value(value.clone()).unwrap();
@@ -891,40 +1166,116 @@ mod tests {
         assert!(!ACTIONS.contains(&"set-volume"));
     }
 
-    const SCREEN: WorkArea = WorkArea { x: 0.0, y: 0.0, width: 1920.0, height: 1032.0 };
-    const RIGHT_SCREEN: WorkArea = WorkArea { x: 1920.0, y: 0.0, width: 1280.0, height: 984.0 };
+    const SCREEN: WorkArea = WorkArea {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1032.0,
+    };
+    const RIGHT_SCREEN: WorkArea = WorkArea {
+        x: 1920.0,
+        y: 0.0,
+        width: 1280.0,
+        height: 984.0,
+    };
 
     #[test]
     fn a_saved_position_on_a_connected_screen_is_kept() {
-        let saved = LogicalBounds { x: 2100.0, y: 700.0, width: 900.0, height: 200.0 };
-        assert_eq!(placement(Some(saved), &[SCREEN, RIGHT_SCREEN], Some(SCREEN)), saved);
-        let tiny = LogicalBounds { x: 100.0, y: 100.0, width: 50.0, height: 20.0 };
+        let saved = LogicalBounds {
+            x: 2100.0,
+            y: 700.0,
+            width: 900.0,
+            height: 200.0,
+        };
+        assert_eq!(
+            placement(Some(saved), &[SCREEN, RIGHT_SCREEN], Some(SCREEN)),
+            saved
+        );
+        let tiny = LogicalBounds {
+            x: 100.0,
+            y: 100.0,
+            width: 50.0,
+            height: 20.0,
+        };
         assert_eq!(
             placement(Some(tiny), &[SCREEN], Some(SCREEN)),
-            LogicalBounds { x: 100.0, y: 100.0, width: MIN_WIDTH, height: MIN_HEIGHT },
+            LogicalBounds {
+                x: 100.0,
+                y: 100.0,
+                width: MIN_WIDTH,
+                height: MIN_HEIGHT
+            },
             "过小的尺寸放大到下限",
         );
     }
 
     #[test]
     fn an_off_screen_position_falls_back_to_the_bottom_center_of_the_primary_screen() {
-        let unplugged = LogicalBounds { x: 2100.0, y: 700.0, width: 900.0, height: 200.0 };
+        let unplugged = LogicalBounds {
+            x: 2100.0,
+            y: 700.0,
+            width: 900.0,
+            height: 200.0,
+        };
         let placed = placement(Some(unplugged), &[SCREEN], Some(SCREEN));
-        assert_eq!(placed, LogicalBounds { x: 530.0, y: 780.0, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT });
-        let mostly_off = LogicalBounds { x: 1700.0, y: 900.0, width: 900.0, height: 200.0 };
-        assert_eq!(placement(Some(mostly_off), &[SCREEN], Some(SCREEN)).x, 530.0, "只露出一小角的也重新摆放");
-        assert_eq!(placement(None, &[SCREEN], Some(SCREEN)), placed, "第一次打开放在主屏幕底部居中");
-        let narrow = WorkArea { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
-        assert_eq!(placement(None, &[narrow], None).width, 640.0, "窄屏幕上按八成宽度");
+        assert_eq!(
+            placed,
+            LogicalBounds {
+                x: 530.0,
+                y: 780.0,
+                width: DEFAULT_WIDTH,
+                height: DEFAULT_HEIGHT
+            }
+        );
+        let mostly_off = LogicalBounds {
+            x: 1700.0,
+            y: 900.0,
+            width: 900.0,
+            height: 200.0,
+        };
+        assert_eq!(
+            placement(Some(mostly_off), &[SCREEN], Some(SCREEN)).x,
+            530.0,
+            "只露出一小角的也重新摆放"
+        );
+        assert_eq!(
+            placement(None, &[SCREEN], Some(SCREEN)),
+            placed,
+            "第一次打开放在主屏幕底部居中"
+        );
+        let narrow = WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        assert_eq!(
+            placement(None, &[narrow], None).width,
+            640.0,
+            "窄屏幕上按八成宽度"
+        );
     }
 
     #[test]
     fn hit_regions_are_validated_and_hit_tested_in_css_pixels() {
-        let region = HitRegion { x: 10.0, y: 8.0, width: 32.0, height: 32.0 };
+        let region = HitRegion {
+            x: 10.0,
+            y: 8.0,
+            width: 32.0,
+            height: 32.0,
+        };
         assert!(region.valid());
         assert!(region.contains(20.0, 20.0));
         assert!(!region.contains(50.0, 20.0));
-        assert!(!HitRegion { x: f64::NAN, ..region }.valid());
-        assert!(!HitRegion { width: -1.0, ..region }.valid());
+        assert!(!HitRegion {
+            x: f64::NAN,
+            ..region
+        }
+        .valid());
+        assert!(!HitRegion {
+            width: -1.0,
+            ..region
+        }
+        .valid());
     }
 }

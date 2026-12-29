@@ -5,11 +5,13 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   usePlayerStore,
   type TrackInfo,
-  normalizeTrack,
   displayAlbum,
   tracePlaybackUi,
 } from '@/stores/player'
+import { useBiliVideoPartsStore } from '@/stores/biliVideoParts'
 import { useDownloadStore } from '@/stores/download'
+import { useLocalPlaylistsStore } from '@/stores/localPlaylists'
+import { modsArrangePlaylists, useShownPlaylist } from '@/stores/mods/app/lists'
 import { useTrackDownloadMenu } from '@/composables/useTrackDownloadMenu'
 import { useToastStore } from '@/stores/toast'
 import { useI18n } from 'vue-i18n'
@@ -17,10 +19,12 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import M3Dialog from '@/components/ui/M3Dialog.vue'
 import AddToPlaylistDialog from '@/components/AddToPlaylistDialog.vue'
+import TrackListHeader from '@/components/library/TrackListHeader.vue'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
-import ContextMenu from '@/components/ui/ContextMenu.vue'
+import ModContextMenu from '@/components/mods/app/ModContextMenu.vue'
 import LocateTrackFab from '@/components/LocateTrackFab.vue'
 import TrackSelectionToolbar from '@/components/TrackSelectionToolbar.vue'
+import LocalPlaylistNeteaseSync from '@/components/library/LocalPlaylistNeteaseSync.vue'
 import { useLocateCurrentTrack } from '@/composables/useLocateCurrentTrack'
 import { useTrackActivation } from '@/composables/useTrackActivation'
 import {
@@ -28,10 +32,9 @@ import {
   type ContextMenuActionItem,
   type ContextMenuItem,
 } from '@/utils/contextMenu'
-import { localPlaylistDisplayName } from '@/modules/library/localPlaylists'
+import { isFavoritesPlaylist, localPlaylistDisplayName } from '@/modules/library/localPlaylists'
 import { recordPlaylistOpen } from '@/modules/library/playlistUsage'
 import { createLogger } from '@/utils/logger'
-import { neteaseSongArtists } from '@/modules/library/artistNavigation'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
 
 const log = createLogger('local-playlist-view')
@@ -39,14 +42,20 @@ const log = createLogger('local-playlist-view')
 const route = useRoute()
 const router = useRouter()
 const player = usePlayerStore()
+const biliParts = useBiliVideoPartsStore()
 const { onTrackClick, onTrackDoubleClick } = useTrackActivation()
 const downloadStore = useDownloadStore()
 const toast = useToastStore()
 const { t } = useI18n()
+const localPlaylists = useLocalPlaylistsStore()
+const playlist = computed(() => localPlaylists.playlists.find(item => item.id === String(route.params.id)))
+const playlistName = computed(() => playlist.value
+  ? localPlaylistDisplayName(playlist.value, { favorites: t('library.liked_songs'), localFiles: t('library.local_files') })
+  : '')
+const isFavorites = computed(() => !!playlist.value && isFavoritesPlaylist(playlist.value))
 
 const isLoading = ref(true)
 const error = ref<string | null>(null)
-const playlistName = ref('')
 const searchQuery = ref('')
 const selectionMode = ref(false)
 const selectedIds = ref<Set<string>>(new Set())
@@ -58,6 +67,8 @@ const dragLandingTrackKey = ref<string | null>(null)
 const dragUnderGlassKeys = ref<Set<string>>(new Set())
 const dragGlassActive = ref(false)
 const isPersistingTrackOrder = ref(false)
+const neteaseSync = ref<InstanceType<typeof LocalPlaylistNeteaseSync> | null>(null)
+const neteaseSyncBusy = ref(false)
 const dragPointerId = ref<number | null>(null)
 const trackListRef = ref<HTMLElement | null>(null)
 const dragStartPointerY = ref(0)
@@ -73,7 +84,6 @@ let dragRowSnapshots: Array<{
   layoutTop: number
   layoutHeight: number
 }> = []
-let dragListBounds: { top: number; bottom: number } | null = null
 let dragLandingTimer: ReturnType<typeof window.setTimeout> | null = null
 // 拖拽行的相邻行 key，用于屏蔽等价于原位的无效落点
 let dragPrevSiblingKey: string | null = null
@@ -142,7 +152,10 @@ function scheduleDragGlassActivation() {
   })
 }
 
-const filteredTracks = computed(() => filterAndRank(searchQuery.value, tracks.value, track =>
+/** 模组整理过的样子，只用来显示和播放。删除和排序改的始终是歌单自己那一份 */
+const shownTracks = useShownPlaylist(() => ({ source: 'local', id: String(route.params.id), title: playlistName.value }), () => tracks.value)
+
+const filteredTracks = computed(() => filterAndRank(searchQuery.value, shownTracks.value, track =>
   trackSearchTokens({ ...track, album: displayAlbum(track.album || '') })))
 
 // 大歌单窗口渲染：首屏只画一批，滚动触底再扩，避免 800+ DOM 卡死
@@ -198,7 +211,7 @@ const { fabVisible: locateFabVisible, locate: locateCurrentTrack } = useLocateCu
   },
 })
 
-const selectedTracks = computed(() => tracks.value.filter(t => selectedIds.value.has(trackSelectionKey(t))))
+const selectedTracks = computed(() => shownTracks.value.filter(t => selectedIds.value.has(trackSelectionKey(t))))
 const selectedCount = computed(() => selectedIds.value.size)
 // 选择操作仍基于完整过滤结果，不限于当前窗口
 const visibleSelectedCount = computed(() => filteredTracks.value.filter(t => selectedIds.value.has(trackSelectionKey(t))).length)
@@ -226,49 +239,33 @@ async function loadDetail(options: { silent?: boolean } = {}) {
 
   const loadStarted = performance.now()
   const silent = options.silent === true
+  // 打开时先显示上次的内容；静默刷新时不用，免得刚删掉的歌又冒出来
+  if (!silent) tracks.value = [...localPlaylists.rememberedTracks(id) ?? tracks.value]
   log.info('playlist load begin:', {
     playlistId: id,
     silent,
+    shown: tracks.value.length,
     loadingAudio: player.isLoadingAudio,
     currentTrackId: player.currentTrack?.id || '',
   })
-  // 收藏切换触发的静默刷新不闪 loading，避免列表跳动
-  if (!silent || tracks.value.length === 0) {
-    isLoading.value = true
-  }
+  // 已有内容时原地换新，不闪 loading、列表不跳
+  isLoading.value = tracks.value.length === 0
   error.value = null
 
   try {
-    const listStarted = performance.now()
-    const playlists = await invoke<{ id: string; name: string }[]>('get_home_local_playlists')
-    log.info('playlist list returned:', {
-      playlistId: id,
-      count: playlists.length,
-      elapsedMs: Math.round(performance.now() - listStarted),
-      loadingAudio: player.isLoadingAudio,
-    })
-    const pl = playlists.find(p => p.id === id)
-    playlistName.value = pl
-      ? localPlaylistDisplayName(pl, { favorites: t('library.liked_songs'), localFiles: t('library.local_files') })
-      : ''
-
-    const tracksStarted = performance.now()
-    const trackList = await invoke<any[]>('get_playlist_tracks', { id })
-    log.info('playlist tracks returned:', {
-      playlistId: id,
-      count: trackList.length,
-      elapsedMs: Math.round(performance.now() - tracksStarted),
-      loadingAudio: player.isLoadingAudio,
-    })
-    tracks.value = trackList.map(normalizeTrack)
+    const [trackList] = await Promise.all([
+      localPlaylists.loadTracks(id),
+      localPlaylists.playlists.length > 0 ? undefined : localPlaylists.load(),
+    ])
+    tracks.value = [...trackList]
     // 静默刷新不重复预取，减少 IO；也不算一次打开
     if (!silent) {
       player.prefetchPlaybackTracks(tracks.value)
-      if (pl) {
+      if (playlist.value) {
         recordPlaylistOpen({
           source: 'local',
           id,
-          name: pl.name,
+          name: playlist.value.name,
           coverUrl: tracks.value.find(track => track.coverUrl)?.coverUrl,
           trackCount: tracks.value.length,
         })
@@ -281,9 +278,9 @@ async function loadDetail(options: { silent?: boolean } = {}) {
       loadingAudio: player.isLoadingAudio,
       currentTrackId: player.currentTrack?.id || '',
     })
-  } catch (e: any) {
+  } catch (e) {
     if (!silent) {
-      error.value = e?.toString() || t('player.load_failed')
+      error.value = String(e ?? '') || t('player.load_failed')
     }
     log.error('playlist load failed:', {
       playlistId: id,
@@ -306,10 +303,6 @@ async function loadDetail(options: { silent?: boolean } = {}) {
 const trackMenu = ref<{ show: boolean; x: number; y: number; track: TrackInfo | null; index: number }>({
   show: false, x: 0, y: 0, track: null, index: -1,
 })
-/// 多歌手选择菜单（点曲目行的歌手名时弹出）
-const artistMenu = ref<{ show: boolean; x: number; y: number; items: ContextMenuItem[] }>({
-  show: false, x: 0, y: 0, items: [],
-})
 const showAddToPlaylist = ref(false)
 const addToPlaylistTarget = ref<TrackInfo | null>(null)
 const addToPlaylistTargets = ref<TrackInfo[]>([])
@@ -324,65 +317,6 @@ function openTrackMenu(e: MouseEvent, track: TrackInfo, index: number) {
   let x = rect.left - 204
   if (x < 8) x = rect.right + 4
   trackMenu.value = { show: true, x, y: rect.top, track, index }
-}
-
-function neteaseSongIdOf(track: TrackInfo): number | null {
-  const match = /^netease:(\d+)$/.exec(track.id)
-  return match ? Number(match[1]) : null
-}
-
-function isNeteaseTrack(track: TrackInfo): boolean {
-  return neteaseSongIdOf(track) !== null
-}
-
-/// 曲目行歌手名：单歌手直接跳转，多歌手弹菜单。
-/// 本地歌单没预存歌手 id（曲目来自数据库），点开时查一次歌曲详情。
-async function openTrackArtistMenu(event: MouseEvent, track: TrackInfo) {
-  const songId = neteaseSongIdOf(track)
-  if (!songId) return
-  try {
-    const detail = await invoke('get_netease_song_detail', { songId })
-    const artists = neteaseSongArtists(detail, songId)
-    if (artists.length === 0) return
-    if (artists.length === 1) {
-      router.push({ name: 'netease-artist', params: { id: artists[0].id } })
-      return
-    }
-    artistMenu.value = {
-      show: true,
-      x: event.clientX,
-      y: event.clientY,
-      items: artists.map(artist =>
-        createContextMenuItem(artist.name, { id: String(artist.id), icon: 'person' }),
-      ),
-    }
-  } catch (e) {
-    log.error('open track artist failed:', e)
-  }
-}
-
-function handleArtistMenuClick(item: ContextMenuActionItem) {
-  artistMenu.value.show = false
-  const id = Number(item.id)
-  if (Number.isSafeInteger(id) && id > 0) {
-    router.push({ name: 'netease-artist', params: { id } })
-  }
-}
-
-/// 曲目行专辑名：点击时取一次详情拿专辑 id
-async function openTrackAlbum(track: TrackInfo) {
-  const songId = neteaseSongIdOf(track)
-  if (!songId) return
-  try {
-    const detail = await invoke<any>('get_netease_song_detail', { songId })
-    const song = (detail?.songs || []).find((item: any) => Number(item?.id) === songId)
-    const albumId = Number(song?.al?.id)
-    if (Number.isSafeInteger(albumId) && albumId > 0) {
-      router.push({ name: 'netease-album', params: { id: albumId } })
-    }
-  } catch (e) {
-    log.error('open track album failed:', e)
-  }
 }
 
 function openTrackContextMenu(e: MouseEvent, track: TrackInfo, index: number) {
@@ -467,12 +401,12 @@ async function confirmRemove() {
 
 function addToQueueNext(track: TrackInfo) {
   closeTrackMenu()
-  player.addToQueueNext(track)
+  player.addToQueueNext({ ...track })
 }
 
 function addToQueueEnd(track: TrackInfo) {
   closeTrackMenu()
-  player.addToQueueEnd(track)
+  player.addToQueueEnd({ ...track })
 }
 
 const trackMenuItems = computed<ContextMenuItem[]>(() => [
@@ -560,7 +494,7 @@ function invertSelectionVisible() {
 }
 
 function onTrackDragPointerDown(e: PointerEvent, track: TrackInfo) {
-  if (!selectionMode.value || isPersistingTrackOrder.value) return
+  if (!selectionMode.value || isPersistingTrackOrder.value || modsArrangePlaylists()) return
   if (e.pointerType === 'mouse' && e.button !== 0) return
   e.preventDefault()
   clearDragLandingState()
@@ -650,12 +584,10 @@ function captureTrackDragSnapshot() {
   const draggedKey = dragTrackKey.value
   if (!list || !draggedKey) {
     dragRowSnapshots = []
-    dragListBounds = null
     return
   }
 
   const listRect = list.getBoundingClientRect()
-  dragListBounds = { top: listRect.top, bottom: listRect.bottom }
   const rows = [...list.querySelectorAll<HTMLElement>('.track-item')]
   const draggedIndex = rows.findIndex(row => (row.dataset.trackKey || '') === draggedKey)
   dragPrevSiblingKey = draggedIndex > 0 ? rows[draggedIndex - 1].dataset.trackKey || null : null
@@ -773,7 +705,6 @@ function cleanupTrackDrag() {
   dragRowHeight.value = 0
   dragOffsetY.value = 0
   dragRowSnapshots = []
-  dragListBounds = null
 }
 
 function cancelTrackDrag() {
@@ -833,11 +764,11 @@ async function onTrackDragPointerUp(e: PointerEvent) {
 
 function playSelected() {
   if (selectedTracks.value.length === 0) return
-  player.playAll(selectedTracks.value, undefined, undefined, String(route.params.id))
+  player.playAll(selectedTracks.value.map(track => ({ ...track })), undefined, undefined, String(route.params.id))
 }
 
 function addSelectedToQueueEnd() {
-  for (const track of selectedTracks.value) player.addToQueueEnd(track)
+  for (const track of selectedTracks.value) player.addToQueueEnd({ ...track })
   toast.success(t('player.added_to_queue_count', { count: selectedTracks.value.length }))
 }
 
@@ -848,13 +779,13 @@ function downloadSelected() {
 }
 
 function playAll() {
-  if (tracks.value.length === 0) return
-  player.playAll(tracks.value, undefined, undefined, String(route.params.id))
+  if (shownTracks.value.length === 0) return
+  player.playAll(shownTracks.value.map(track => ({ ...track })), undefined, undefined, String(route.params.id))
 }
 
 function shufflePlay() {
-  if (tracks.value.length === 0) return
-  player.shufflePlay(tracks.value, String(route.params.id))
+  if (shownTracks.value.length === 0) return
+  player.shufflePlay(shownTracks.value.map(track => ({ ...track })), String(route.params.id))
 }
 
 function playTrack(track: TrackInfo) {
@@ -867,7 +798,15 @@ function playTrack(track: TrackInfo) {
     toggleSelected(trackSelectionKey(track))
     return
   }
-  player.playAll(filteredTracks.value, track.id, trackSelectionKey(track), String(route.params.id))
+  const playlistId = String(route.params.id)
+  // 搜索只用来定位歌曲：点击后仍按完整列表排队，从这首开始播放，不把队列缩成搜索结果
+  const playlistTracks = shownTracks.value
+  // 播放器会给队列条目补 CID，保留原歌单里的合集身份
+  void biliParts.request(
+    track,
+    () => player.playAll(playlistTracks.map(item => ({ ...item })), track.id, trackSelectionKey(track), playlistId),
+    (parts, startTrackId) => player.playAll(parts, startTrackId, undefined, playlistId),
+  )
 }
 
 function prefetchTrack(track: TrackInfo) {
@@ -930,7 +869,7 @@ onUnmounted(() => {
 
 <template>
   <div ref="detailViewRef" class="detail-view" @scroll.passive="onDetailScroll">
-    <header class="detail-header">
+    <header class="detail-header" data-tauri-drag-region>
       <button class="back-btn" @click="router.back()">
         <span class="material-symbols-rounded">arrow_back</span>
       </button>
@@ -976,6 +915,17 @@ onUnmounted(() => {
             <button class="hero-icon-btn" :title="t('common.multi_select')" @click="enterSelectionMode()">
               <span class="material-symbols-rounded">checklist</span>
             </button>
+            <!-- 只有收藏页能同步到网易云「我喜欢的音乐」（对齐 Android isFavorites） -->
+            <button
+              v-if="isFavorites"
+              class="hero-icon-btn"
+              :title="t('library.netease_sync_liked')"
+              :aria-label="t('library.netease_sync_liked')"
+              :disabled="neteaseSyncBusy"
+              @click="neteaseSync?.startLikedSync(tracks)"
+            >
+              <span class="material-symbols-rounded" :class="{ spinning: neteaseSyncBusy }">{{ neteaseSyncBusy ? 'progress_activity' : 'sync' }}</span>
+            </button>
           </div>
         </div>
       </div>
@@ -988,9 +938,12 @@ onUnmounted(() => {
           v-if="selectionMode"
           class="sticky-selection-toolbar"
           :selected-count="selectedCount"
+          :tracks="selectedTracks"
           :visible-selected-count="visibleSelectedCount"
           :all-visible-selected="allVisibleSelected"
           show-delete
+          show-netease-sync
+          :netease-sync-disabled="neteaseSyncBusy"
           :delete-label="t('common.remove_selected')"
           @select-all="toggleSelectAllVisible"
           @invert-selection="invertSelectionVisible"
@@ -998,9 +951,11 @@ onUnmounted(() => {
           @queue="addSelectedToQueueEnd"
           @playlist="openBatchAddToPlaylist"
           @download="downloadSelected"
+          @netease-sync="neteaseSync?.startPlaylistSync(selectedTracks)"
           @delete="requestBatchRemove"
           @exit="leaveSelectionMode"
         />
+        <TrackListHeader album more />
         <div ref="trackListRef" class="track-list">
         <div
           class="drop-indicator"
@@ -1049,22 +1004,9 @@ onUnmounted(() => {
           </div>
           <div class="track-info">
             <div class="track-title">{{ track.title }}</div>
-            <div class="track-meta">
-              <span
-                class="meta-link"
-                :class="{ 'meta-link--static': !isNeteaseTrack(track) }"
-                @click.stop="openTrackArtistMenu($event, track)"
-              >{{ track.artist }}</span>
-              <template v-if="displayAlbum(track.album)">
-                <span class="meta-sep"> · </span>
-                <span
-                  class="meta-link"
-                  :class="{ 'meta-link--static': !isNeteaseTrack(track) }"
-                  @click.stop="openTrackAlbum(track)"
-                >{{ displayAlbum(track.album) }}</span>
-              </template>
-            </div>
+            <div class="track-meta">{{ track.artist }}<span v-if="displayAlbum(track.album)" class="track-meta-album"> · {{ displayAlbum(track.album) }}</span></div>
           </div>
+          <div class="track-album">{{ displayAlbum(track.album) }}</div>
           <span
             v-if="downloadStore.isDownloaded(track.id)"
             class="track-download-badge material-symbols-rounded filled"
@@ -1074,7 +1016,7 @@ onUnmounted(() => {
             v-if="selectionMode"
             class="track-drag-handle material-symbols-rounded"
             type="button"
-            :disabled="isPersistingTrackOrder"
+            :disabled="isPersistingTrackOrder || modsArrangePlaylists()"
             :title="t('common.drag_to_reorder')"
             @pointerdown.stop="onTrackDragPointerDown($event, track)"
             @click.stop
@@ -1095,24 +1037,15 @@ onUnmounted(() => {
       @click="locateCurrentTrack"
     />
 
-    <ContextMenu
+    <ModContextMenu
       :open="trackMenu.show"
       :x="trackMenu.x"
       :y="trackMenu.y"
       :items="trackMenuItems"
+      :track="trackMenu.track"
       @update:open="trackMenu.show = $event"
       @click="handleTrackMenuClick"
     />
-
-    <ContextMenu
-      :open="artistMenu.show"
-      :x="artistMenu.x"
-      :y="artistMenu.y"
-      :items="artistMenu.items"
-      @update:open="artistMenu.show = $event"
-      @click="handleArtistMenuClick"
-    />
-
 
     <!-- 删除确认对话框 -->
     <M3Dialog
@@ -1128,6 +1061,11 @@ onUnmounted(() => {
     </M3Dialog>
 
     <AddToPlaylistDialog v-model:open="showAddToPlaylist" :track="addToPlaylistTarget" :tracks="addToPlaylistTargets" />
+    <LocalPlaylistNeteaseSync
+      ref="neteaseSync"
+      @update:busy="neteaseSyncBusy = $event"
+      @started="leaveSelectionMode"
+    />
   </div>
 </template>
 
@@ -1137,8 +1075,8 @@ onUnmounted(() => {
 
 .sticky-selection-toolbar {
   position: sticky;
-  /* 排在常驻 detail-header（56px 高）之下，避免两个 sticky 叠死在同一位置 */
-  top: 60px;
+  /* 排在常驻 detail-header（占顶栏一行）之下，避免两个 sticky 叠死在同一位置 */
+  top: calc(var(--titlebar-height, 48px) + 4px);
   z-index: 10;
 }
 
@@ -1374,28 +1312,8 @@ onUnmounted(() => {
 }
 
 .dialog-msg {
-  font-size: 14px;
+  font-size: var(--fs-14);
   color: var(--md-on-surface-variant);
   line-height: 1.5;
-}
-
-/* 曲目行的歌手/专辑：有歌曲 id 才可点 */
-.meta-link {
-  cursor: pointer;
-  transition: color var(--duration-short);
-
-  &:hover {
-    color: var(--md-primary);
-    text-decoration: underline;
-  }
-
-  &.meta-link--static {
-    cursor: inherit;
-    pointer-events: none;
-  }
-}
-
-.meta-sep {
-  white-space: pre;
 }
 </style>

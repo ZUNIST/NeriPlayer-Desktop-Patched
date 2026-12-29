@@ -13,7 +13,7 @@ assert.ok(existsSync(componentUrl), 'Cookie login dialog must exist before it ca
 const listeners = new Set()
 globalThis.Document = class Document {}
 globalThis.ShadowRoot = class ShadowRoot {}
-globalThis.document = Object.assign(new Document(), {
+globalThis.document = Object.assign(new globalThis.Document(), {
   activeElement: null,
   addEventListener(type, listener) { assert.equal(type, 'keydown'); listeners.add(listener) },
   removeEventListener(type, listener) { assert.equal(type, 'keydown'); listeners.delete(listener) },
@@ -45,6 +45,8 @@ const dialog = await loadComponent(new URL('../src/components/ui/M3Dialog.vue', 
   vue: runtime,
   'vue-i18n': { useI18n: () => ({ t: translate }) },
   '@/composables/useEscapeClose': escapeExports,
+  // 这里的节点没有焦点，焦点行为由 useDialogFocus.test.ts 覆盖
+  '@/composables/useDialogFocus': { useDialogFocus: () => ({ keepTabInside() {} }) },
 })
 
 function node(type, text = '') {
@@ -120,7 +122,7 @@ async function mount({ platform = 'netease', login = async () => true } = {}) {
     await flush()
   }
   const submit = async () => { button('filled').props.onClick(); await flush() }
-  const cancel = async () => { button('text').props.onClick(); await flush() }
+  const cancel = async () => { button('tonal').props.onClick(); await flush() }
   return { calls, updates, props, root, textarea, button, input, submit, cancel, stop: () => app.unmount() }
 }
 
@@ -148,6 +150,17 @@ await test('platform dialogs use a short title, platform identity and compact co
       assert.deepEqual(allNodes(format).filter(target => target.type === 'code').map(target => target.text), keys)
       assert.ok(nodes.some(target => target.text === 'settings.cookie_login_private'))
       assert.equal(r.textarea().props['aria-label'], 'settings.cookie_login_content')
+    } finally { r.stop() }
+  }
+})
+
+await test('only the YouTube dialog warns that an imported cookie shares the browser session', async () => {
+  for (const platform of ['netease', 'bilibili', 'youtube']) {
+    const r = await mount({ platform })
+    try {
+      const format = allNodes(r.root).find(target => target.props.class === 'cookie-format-card')
+      const hints = allNodes(format).filter(target => target.text === 'settings.cookie_login_youtube_session_hint')
+      assert.equal(hints.length, platform === 'youtube' ? 1 : 0, platform)
     } finally { r.stop() }
   }
 })

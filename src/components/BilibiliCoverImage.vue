@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
-  normalizeCoverUrlForDisplay,
+  buildBiliThumbnailUrl,
+  coverImageUrl,
   normalizeProxiedCoverUrl,
   peekCoverImage,
   resolveCoverImage,
 } from '@/utils/bilibiliCover'
+import { isBackendCover } from '@/utils/cover/serverCover'
 import { createLogger } from '@/utils/logger'
 import { summarizeLogError } from '@/utils/logSanitizer'
 
@@ -14,6 +16,8 @@ defineOptions({ inheritAttrs: false })
 const props = withDefaults(defineProps<{
   src?: string | null
   alt?: string
+  /** 列表行按显示尺寸（设备像素）取 B 站缩略图，不拉原图；其它来源不受影响 */
+  thumbnail?: readonly [number, number]
 }>(), {
   src: '',
   alt: '',
@@ -25,12 +29,13 @@ const resolvedSrc = ref('')
 let resolveRequestToken = 0
 let renderRetryCount = 0
 
-watch(() => props.src, (src) => {
+const source = computed(() => props.src && props.thumbnail
+  ? buildBiliThumbnailUrl(props.src, ...props.thumbnail)
+  : props.src || '')
+
+watch(source, (src) => {
   resolveRequestToken++
-  const proxiedUrl = normalizeProxiedCoverUrl(src || '')
-  const cachedSrc = peekCoverImage(src || '')
-  const normalizedSrc = proxiedUrl || normalizeCoverUrlForDisplay(src || '')
-  resolvedSrc.value = cachedSrc || normalizedSrc
+  resolvedSrc.value = peekCoverImage(src || '') || coverImageUrl(src || '')
   renderRetryCount = 0
   if (!src) return
 
@@ -79,7 +84,8 @@ async function loadCover(src: string, forceRefresh: boolean) {
 function handleError(event: Event) {
   const image = event.currentTarget as HTMLImageElement
   const failedSrc = image.getAttribute('src') || image.src
-  const proxiedUrl = normalizeProxiedCoverUrl(props.src || '')
+  // 音乐服务器的封面本来就是后端取的，失败后换个方式再取一遍也不会成功
+  const proxiedUrl = isBackendCover(source.value) ? '' : normalizeProxiedCoverUrl(source.value)
   if (failedSrc !== resolvedSrc.value) return
 
   log.warn('image failed:', {

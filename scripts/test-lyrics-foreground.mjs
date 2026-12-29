@@ -3,7 +3,9 @@ import { readFile } from 'node:fs/promises'
 import * as vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import ts from 'typescript'
+import { format, loadModule } from './bili-subtitle-test-loader.mjs'
 
+const lineSizes = loadModule('../src/modules/lyrics/lineSizes.ts')
 const source = await readFile(new URL('../src/components/LyricsView.vue', import.meta.url), 'utf8')
 const script = compileScript(parse(source).descriptor, {
   id: 'lyrics-foreground-test', genDefaultAs: 'component',
@@ -80,12 +82,16 @@ async function mount(overrides = {}) {
     lyricBlur: true, lyricBlurAmount: 1, lyricFontScale: 1,
   })
   const dependencies = {
+    '@/modules/layout/afterPageLeaves': { afterPageLeaves: release => release() },
+    '@/modules/lyrics/lyricsFormat': format,
+    '@/modules/lyrics/lineSizes': lineSizes,
     vue,
     '@amll-core/lyric-player/dom/index.ts': { DomLyricPlayer: FakeDomLyricPlayer },
     '@/stores/settings': { useSettingsStore: () => settings },
     'vue-i18n': { useI18n: () => ({ t: key => key }) },
     '@tauri-apps/plugin-clipboard-manager': { writeText: async () => {} },
     '@/components/ui/ContextMenu.vue': { default: {} },
+    '@/components/LyricShareDialog.vue': { default: {} },
     '@/utils/frameLoop': { scheduleFrame, cancelFrame },
     '@/utils/contextMenu': { createContextMenuItem: (label, options) => ({ label, ...options }) },
   }
@@ -117,6 +123,10 @@ async function mount(overrides = {}) {
     }
   }
   await vue.nextTick()
+  // 页面画出来、滑动开始之后才建播放器
+  frame()
+  frame()
+  await new Promise(resolve => setTimeout(resolve))
   for (let index = 0; index < 6; index++) frame()
   await vue.nextTick()
   assert.equal(players.length, 1)

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import ts from 'typescript'
+import { inlineServerImports } from './server-module-loader.mjs'
 
 const sourceUrl = new URL('../src/utils/bilibiliCoverCache.ts', import.meta.url)
-const source = await readFile(sourceUrl, 'utf8')
+const source = inlineServerImports(await readFile(sourceUrl, 'utf8'))
 const compiled = ts.transpileModule(source, {
   compilerOptions: {
     module: ts.ModuleKind.ES2022,
@@ -126,6 +127,36 @@ await run('does not cache fetch, validation, or decode failures', async () => {
   assert.equal(decodeCount, 2)
 })
 
+await run('a forced refresh wins over the request it replaced, whichever ends last', async () => {
+  const pending = []
+  const cache = new BilibiliCoverCache(
+    () => new Promise((resolve, reject) => { pending.push({ resolve, reject }) }),
+    async () => {},
+  )
+  const url = coverUrl('refresh-race')
+  const first = cache.resolve(url)
+  const refreshed = cache.resolve(url, { forceRefresh: true })
+  const joined = cache.resolve(url)
+  assert.equal(pending.length, 2)
+  pending[1].resolve(dataUrl('new'))
+  assert.equal(await refreshed, dataUrl('new'))
+  assert.equal(await joined, dataUrl('new'))
+  pending[0].resolve(dataUrl('old'))
+  assert.equal(await first, dataUrl('old'))
+  assert.equal(cache.peek(url), dataUrl('new'))
+
+  // 被顶替的请求先结束时，也不能把新请求从在途表里抹掉
+  const stale = cache.resolve(coverUrl('refresh-order'))
+  const fresh = cache.resolve(coverUrl('refresh-order'), { forceRefresh: true })
+  pending[2].reject(new Error('gone'))
+  await assert.rejects(stale, /gone/)
+  void cache.resolve(coverUrl('refresh-order'))
+  assert.equal(pending.length, 4)
+  pending[3].resolve(dataUrl('fresh'))
+  assert.equal(await fresh, dataUrl('fresh'))
+  assert.equal(cache.peek(coverUrl('refresh-order')), dataUrl('fresh'))
+})
+
 await run('uses LRU eviction and keeps query variants isolated', async () => {
   const fetchCounts = new Map()
   const cache = new BilibiliCoverCache(
@@ -223,7 +254,7 @@ await run('defers backend proxy work until a rendered image fails', async () => 
     new URL('../src/components/BilibiliCoverImage.vue', import.meta.url),
     'utf8',
   )
-  assert.match(componentSource, /resolvedSrc\.value = cachedSrc \|\| normalizedSrc/)
+  assert.match(componentSource, /resolvedSrc\.value = peekCoverImage\(src \|\| ''\) \|\| coverImageUrl\(src \|\| ''\)/)
   assert.doesNotMatch(componentSource, /void loadCover\(proxiedUrl, false\)/)
   assert.match(componentSource, /const forceRefresh = renderRetryCount > 0/)
   assert.match(componentSource, /void loadCover\(proxiedUrl, forceRefresh\)/)

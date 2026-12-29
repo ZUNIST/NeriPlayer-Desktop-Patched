@@ -38,14 +38,54 @@ const desktopLyricsStyle = {}
 new Function('exports', ts.transpileModule(await readFile(new URL('../src/modules/desktopLyrics/style.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText)(desktopLyricsStyle)
-const shortcutPlatform = {}
-new Function('exports', ts.transpileModule(await readFile(new URL('../src/modules/shortcuts/platform.ts', import.meta.url), 'utf8'), {
+const desktopPlatform = {}
+new Function('exports', ts.transpileModule(await readFile(new URL('../src/utils/platform.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText)(shortcutPlatform)
+}).outputText)(desktopPlatform)
+const shortcutPlatform = {}
+new Function('require', 'exports', ts.transpileModule(await readFile(new URL('../src/modules/shortcuts/platform.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(() => desktopPlatform, shortcutPlatform)
+const lyricSourcePreference = {}
+new Function('exports', ts.transpileModule(await readFile(new URL('../src/modules/lyrics/lyricSourcePreference.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(lyricSourcePreference)
+const uiScaleRange = {}
+new Function('exports', ts.transpileModule(await readFile(new URL('../src/modules/settings/uiScaleRange.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(uiScaleRange)
+const textScale = {}
+new Function('exports', ts.transpileModule(await readFile(new URL('../src/modules/settings/textScale.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(textScale)
+const appIcon = {}
+new Function('exports', ts.transpileModule(await readFile(new URL('../src/modules/settings/appIcon.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(appIcon)
+const cleanScheme = {}
+new Function('exports', ts.transpileModule(await readFile(new URL('../src/utils/theme/cleanScheme.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(cleanScheme)
+const libraryTabOrder = {}
+new Function('exports', ts.transpileModule(await readFile(new URL('../src/modules/library/libraryTabOrder.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(libraryTabOrder)
+const homeLayout = {}
+new Function('exports', ts.transpileModule(await readFile(new URL('../src/modules/home/homeLayout.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(homeLayout)
+const musicMood = {}
+new Function('exports', ts.transpileModule(await readFile(new URL('../src/modules/insight/musicMood.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(musicMood)
 const shortcutBindings = {}
 new Function('require', 'exports', ts.transpileModule(await readFile(new URL('../src/modules/shortcuts/bindings.ts', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText)(() => shortcutPlatform, shortcutBindings)
+const karaoke = {}
+new Function('require', 'exports', ts.transpileModule(await readFile(new URL('../src/modules/neural/karaoke.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(() => bridge, karaoke)
 const exports = {}
 new Function('require', 'exports', compiled)(name => {
   if (name === 'pinia') return pinia
@@ -55,6 +95,15 @@ new Function('require', 'exports', compiled)(name => {
   if (name === '@/modules/desktopLyrics/style') return desktopLyricsStyle
   if (name === '@/modules/shortcuts/bindings') return shortcutBindings
   if (name === '@/modules/audioEffects/model') return audioEffectsModel
+  if (name === '@/modules/lyrics/lyricSourcePreference') return lyricSourcePreference
+  if (name === '@/modules/settings/uiScaleRange') return uiScaleRange
+  if (name === '@/modules/settings/textScale') return textScale
+  if (name === '@/modules/settings/appIcon') return appIcon
+  if (name === '@/utils/theme/cleanScheme') return cleanScheme
+  if (name === '@/modules/library/libraryTabOrder') return libraryTabOrder
+  if (name === '@/modules/home/homeLayout') return homeLayout
+  if (name === '@/modules/insight/musicMood') return musicMood
+  if (name === '@/modules/neural/karaoke') return karaoke
   throw new Error(`Unexpected settings dependency: ${name}`)
 }, exports)
 

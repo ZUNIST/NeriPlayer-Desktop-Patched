@@ -2,7 +2,7 @@
  * KaraokeLine - DOM 逐字渲染
  */
 
-import type { LyricWord } from '@/stores/player'
+import type { LyricWord } from '@/types/track'
 import { createLogger } from '@/utils/logger'
 
 const log = createLogger('karaoke-line')
@@ -265,7 +265,7 @@ export class KaraokeLine {
     const words = toInternalWords(lyricWords, lineStart, lineEnd, fallbackText)
     this.lineEndTime = Math.max(lineEnd, ...words.map(word => word.endTime))
     this.fallbackText = fallbackText || words.map(word => word.word).join('')
-    container.replaceChildren()
+    container.textContent = ''
     container.style.setProperty('--bright-mask-alpha', '1')
     container.style.setProperty('--dark-mask-alpha', '1')
 

@@ -7,6 +7,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { usePlayerStore, type TrackInfo } from '@/stores/player'
 import { useTrackActivation } from '@/composables/useTrackActivation'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
+import ExpandableText from '@/components/ui/ExpandableText.vue'
 import TrackContextMenu from '@/components/TrackContextMenu.vue'
 import CollectionContextMenu from '@/components/CollectionContextMenu.vue'
 import { collectionWebUrl } from '@/utils/collectionLinks'
@@ -17,6 +18,7 @@ import {
 } from '@/modules/library/playlistDetailCache'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
 import { resolveNeteaseCover, resolveNeteaseCoverSized } from '@/utils/neteaseCover'
+import { asArray, asRecord, dig } from '@/utils/json'
 import { createLogger } from '@/utils/logger'
 import { useToastStore } from '@/stores/toast'
 import { useArtistFavorite } from '@/modules/library/favoriteArtistState'
@@ -100,18 +102,20 @@ function onViewScroll(e: Event) {
   }
 }
 
-function parseHeader(raw: any): ArtistHeader {
-  const artist = raw?.data?.artist || raw?.artist || {}
-  const aliasList = Array.isArray(artist.alias) ? artist.alias.filter(Boolean) : []
+/** 专辑发行时间（毫秒时间戳）转年份，缺省为空 */
+function publishYear(value: unknown): string {
+  if (!value || (typeof value !== 'number' && typeof value !== 'string')) return ''
+  return String(new Date(value).getFullYear())
+}
+
+function parseHeader(raw: unknown): ArtistHeader {
+  const artist = asRecord(dig(raw, 'data', 'artist') || dig(raw, 'artist')) ?? {}
+  const aliasList = asArray(artist.alias).filter(Boolean)
   return {
     name: String(artist.name || route.query.name || ''),
     alias: aliasList.join(' / ') || String(route.query.subtitle || ''),
     coverUrl: resolveNeteaseCoverSized('detail', artist.cover, artist.picUrl) || String(route.query.cover || ''),
-    // 头像候选要覆盖网易云实际会返回的三种字段：img1v1Url / picUrl / avatar。
-    // 之前只有 avatar + img1v1Url，漏掉 picUrl，导致部分歌手（接口只给 picUrl）
-    // 一直停在 account_circle 占位图。最后再用路由带的 cover 兜底。
-    avatarUrl: resolveNeteaseCoverSized('list', artist.img1v1Url, artist.picUrl, artist.avatar)
-      || String(route.query.cover || ''),
+    avatarUrl: resolveNeteaseCoverSized('list', artist.avatar, artist.img1v1Url),
     briefDesc: String(artist.briefDesc || ''),
     musicSize: Number(artist.musicSize) || 0,
     albumSize: Number(artist.albumSize) || 0,
@@ -124,11 +128,7 @@ async function load() {
   const request = ++generation
 
   const cacheKey = playlistDetailCacheKey('netease-artist-v2', id)
-  // 不要把 header 预设成 parseHeader(null)：那是个非空对象，会让
-  // `v-if="isLoading && !header"` 永远不成立，网络慢时先渲染出
-  // 「默认头像 + 0 首 + 暂无歌曲」的假空页面，要等接口全回来才更新。
-  // 没有缓存命中时保持 null，让 loading 转圈真正显示。
-  header.value = null
+  header.value = parseHeader(null)
   tracks.value = []
   albums.value = []
   isLoading.value = true
@@ -138,15 +138,15 @@ async function load() {
     header.value = detail.header
     tracks.value = detail.tracks
     albums.value = detail.albums
-    // 缓存只是预览，网络请求仍在跑，保持 isLoading 让数据刷新可见
+    isLoading.value = false
   })
 
   try {
     // 头部/歌曲/专辑并行加载 (对齐 Android loadInitial)
     const [detailRes, songsRes, albumsRes] = await Promise.allSettled([
-      invoke<any>('get_netease_artist_detail', { artistId: id }),
-      invoke<any>('get_netease_artist_songs', { artistId: id }),
-      invoke<any>('get_netease_artist_albums', { artistId: id }),
+      invoke<unknown>('get_netease_artist_detail', { artistId: id }),
+      invoke<unknown>('get_netease_artist_songs', { artistId: id }),
+      invoke<unknown>('get_netease_artist_albums', { artistId: id }),
     ])
     cached.markFresh()
     if (request !== generation) return
@@ -158,29 +158,27 @@ async function load() {
     }
 
     if (songsRes.status === 'fulfilled') {
-      const songs = songsRes.value?.songs || []
-      tracks.value = songs.map((s: any) => ({
-        id: `netease:${s.id}`,
-        title: s.name || '',
-        artist: (s.ar || []).map((a: any) => a.name).join(', '),
-        album: s.al?.name || '',
-        durationMs: s.dt || 0,
-        coverUrl: resolveNeteaseCover(s.al?.picUrl, s.al?.pic),
+      tracks.value = asArray(dig(songsRes.value, 'songs')).map(s => ({
+        id: `netease:${String(dig(s, 'id'))}`,
+        title: String(dig(s, 'name') || ''),
+        artist: asArray(dig(s, 'ar')).map(a => dig(a, 'name')).join(', '),
+        album: String(dig(s, 'al', 'name') || ''),
+        durationMs: Number(dig(s, 'dt')) || 0,
+        coverUrl: resolveNeteaseCover(dig(s, 'al', 'picUrl'), dig(s, 'al', 'pic')),
         audioUrl: '',
       }))
       renderCount.value = Math.min(RENDER_CHUNK, tracks.value.length)
     }
 
     if (albumsRes.status === 'fulfilled') {
-      const rawAlbums = albumsRes.value?.hotAlbums || []
-      albums.value = rawAlbums
-        .filter((al: any) => al?.id && al?.name)
-        .map((al: any) => ({
-          id: Number(al.id),
-          name: String(al.name),
-          coverUrl: resolveNeteaseCover(al.picUrl, al.blurPicUrl, al.pic),
-          publishYear: al.publishTime ? String(new Date(al.publishTime).getFullYear()) : '',
-          size: Number(al.size) || 0,
+      albums.value = asArray(dig(albumsRes.value, 'hotAlbums'))
+        .filter(al => dig(al, 'id') && dig(al, 'name'))
+        .map(al => ({
+          id: Number(dig(al, 'id')),
+          name: String(dig(al, 'name')),
+          coverUrl: resolveNeteaseCover(dig(al, 'picUrl'), dig(al, 'blurPicUrl'), dig(al, 'pic')),
+          publishYear: publishYear(dig(al, 'publishTime')),
+          size: Number(dig(al, 'size')) || 0,
         }))
     }
 
@@ -196,9 +194,9 @@ async function load() {
         albums: albums.value,
       })
     }
-  } catch (e: any) {
+  } catch (e) {
     if (request !== generation) return
-    if (!(await cached.shown())) error.value = e?.toString() || t('player.load_failed')
+    if (!(await cached.shown())) error.value = String(e ?? '') || t('player.load_failed')
     log.error('load artist failed:', e)
   } finally {
     if (request === generation) isLoading.value = false
@@ -210,7 +208,8 @@ function playAll() {
 }
 
 function playTrack(track: TrackInfo) {
-  player.playAll(filteredTracks.value, track.id)
+  // 搜索只用来定位歌曲：点击后仍按完整列表排队，从这首开始播放，不把队列缩成搜索结果
+  player.playAll(tracks.value, track.id)
 }
 
 function openAlbum(album: ArtistAlbum) {
@@ -223,6 +222,7 @@ function openAlbumMenu(event: MouseEvent, album: ArtistAlbum) {
   collectionMenuRef.value?.open(event, {
     route: { name: 'netease-album', params: { id: String(album.id) } },
     webUrl: collectionWebUrl('netease', 'album', album.id),
+    subject: { platform: 'netease', kind: 'album', id: String(album.id), title: album.name, coverUrl: album.coverUrl, songCount: album.size },
   })
 }
 
@@ -242,7 +242,7 @@ onUnmounted(() => { generation++ })
 
 <template>
   <div class="detail-view" @scroll.passive="onViewScroll">
-    <header class="detail-header">
+    <header class="detail-header" data-tauri-drag-region>
       <button class="back-btn" @click="router.back()">
         <span class="material-symbols-rounded">arrow_back</span>
       </button>
@@ -264,35 +264,48 @@ onUnmounted(() => { generation++ })
     </div>
 
     <template v-else>
-      <!-- 歌手头部：无背景图，圆形头像 + 右侧信息并排（对齐网易云） -->
+      <!-- Hero 卡片 (对齐 Android ArtistHeaderCard: 封面大图 + 底部渐变 + 圆头像/名称/别名) -->
       <div class="artist-hero-card">
-        <div class="artist-avatar">
+        <div class="artist-hero-media">
           <BilibiliCoverImage
-            v-if="header?.avatarUrl || header?.coverUrl"
-            :src="header.avatarUrl || header.coverUrl"
+            v-if="header?.coverUrl || header?.avatarUrl"
+            :src="header.coverUrl || header.avatarUrl"
+            class="artist-hero-img"
           />
-          <span v-else class="material-symbols-rounded">account_circle</span>
-        </div>
-        <div class="artist-hero-info">
-          <div class="artist-hero-titleline">
-            <h1 class="artist-name">{{ header?.name || String(route.query.name || '') }}</h1>
-            <div class="artist-stat-chips">
-              <span class="artist-stat-chip">{{ songCountLabel }}</span>
-              <span class="artist-stat-chip">{{ albumCountLabel }}</span>
+          <div v-else class="artist-hero-img artist-hero-img--empty">
+            <span class="material-symbols-rounded" style="font-size: 56px; opacity: 0.3">account_circle</span>
+          </div>
+          <div class="artist-hero-scrim" />
+          <div class="artist-hero-identity">
+            <div class="artist-avatar">
+              <BilibiliCoverImage
+                v-if="header?.avatarUrl || header?.coverUrl"
+                :src="header.avatarUrl || header.coverUrl"
+              />
+              <span v-else class="material-symbols-rounded">account_circle</span>
             </div>
-            <div class="artist-hero-actions">
-              <button class="play-all-btn" :disabled="!tracks.length" @click="playAll">
-                <span class="material-symbols-rounded filled">play_arrow</span>
-                {{ t('player.play_all') }}
-              </button>
-              <button class="artist-follow-btn" :class="{ active: following }" :disabled="changing || !header?.name" @click="toggleFollow">
-                <span class="material-symbols-rounded">{{ following ? 'check' : 'person_add' }}</span>
-                {{ t(following ? 'player.artist_unsubscribe' : 'player.artist_subscribe') }}
-              </button>
+            <div class="artist-identity-text">
+              <h1>{{ header?.name || String(route.query.name || '') }}</h1>
+              <p v-if="header?.alias">{{ header.alias }}</p>
             </div>
           </div>
-          <p v-if="header?.alias" class="artist-alias">{{ header.alias }}</p>
-          <p v-if="header?.briefDesc" class="artist-brief">{{ header.briefDesc }}</p>
+        </div>
+        <div class="artist-hero-body">
+          <div class="artist-stat-chips">
+            <span class="artist-stat-chip">{{ songCountLabel }}</span>
+            <span class="artist-stat-chip">{{ albumCountLabel }}</span>
+          </div>
+          <ExpandableText v-if="header?.briefDesc" class="artist-brief" :text="header.briefDesc" :lines="3" />
+          <div class="artist-hero-actions">
+            <button class="play-all-btn" :disabled="!tracks.length" @click="playAll">
+              <span class="material-symbols-rounded filled">play_arrow</span>
+              {{ t('player.play_all') }}
+            </button>
+            <button class="artist-follow-btn" :class="{ active: following }" :disabled="changing || !header?.name" @click="toggleFollow">
+              <span class="material-symbols-rounded">{{ following ? 'check' : 'person_add' }}</span>
+              {{ t(following ? 'player.artist_unsubscribe' : 'player.artist_subscribe') }}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -353,21 +366,18 @@ onUnmounted(() => { generation++ })
             <div class="track-meta">{{ track.album || track.artist }}</div>
           </div>
           <div class="track-duration">{{ formatDuration(track.durationMs) }}</div>
-          <button class="track-more" @click.stop="trackMenuRef?.open($event, track)">
-            <span class="material-symbols-rounded">more_vert</span>
-          </button>
         </div>
       </div>
 
-      <!-- 专辑列表：网格卡片，对齐网易云专辑墙 -->
-      <div v-else key="artist-albums" class="artist-album-grid">
+      <!-- 专辑列表 -->
+      <div v-else key="artist-albums" class="artist-album-list">
         <div v-if="filteredAlbums.length === 0" class="state-center">
           <p>{{ t(search ? 'player.no_results' : 'player.artist_albums_empty') }}</p>
         </div>
         <div
           v-for="album in filteredAlbums"
           :key="album.id"
-          class="artist-album-card"
+          class="artist-album-item"
           role="button"
           tabindex="0"
           @click="openAlbum(album)"
@@ -380,11 +390,14 @@ onUnmounted(() => { generation++ })
             </BilibiliCoverImage>
             <span v-else class="material-symbols-rounded filled">album</span>
           </div>
-          <div class="artist-album-name" :title="album.name">{{ album.name }}</div>
-          <div class="artist-album-meta">
-            {{ [album.publishYear, album.size ? t('player.track_count', { count: album.size }) : '']
-              .filter(Boolean).join(' · ') }}
+          <div class="artist-album-info">
+            <div class="artist-album-name">{{ album.name }}</div>
+            <div class="artist-album-meta">
+              {{ [album.publishYear, album.size ? t('player.track_count', { count: album.size }) : '']
+                .filter(Boolean).join(' · ') }}
+            </div>
           </div>
+          <span class="material-symbols-rounded" style="font-size: 18px; opacity: 0.3">chevron_right</span>
         </div>
       </div>
       </Transition>
@@ -416,18 +429,58 @@ onUnmounted(() => { generation++ })
   .search-input { min-width: 0; }
 }
 
-// 歌手头部：无背景图，头像与信息左右并排（对齐网易云）
+// Hero 卡片
 .artist-hero-card {
+  border-radius: 28px;
+  overflow: hidden;
+  background: var(--md-surface-container);
+  margin-bottom: 16px;
+}
+
+.artist-hero-media {
+  position: relative;
+  height: 240px;
+}
+
+.artist-hero-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+
+  :deep(img) {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  &--empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--md-surface-variant);
+  }
+}
+
+.artist-hero-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to bottom, transparent 40%, rgba(0, 0, 0, 0.55));
+}
+
+.artist-hero-identity {
+  position: absolute;
+  left: 20px;
+  right: 20px;
+  bottom: 16px;
   display: flex;
   align-items: center;
-  gap: 20px;
-  padding: 4px 2px 18px;
-  margin-bottom: 4px;
+  gap: 14px;
 }
 
 .artist-avatar {
-  width: 120px;
-  height: 120px;
+  width: 64px;
+  height: 64px;
   border-radius: 50%;
   overflow: hidden;
   flex-shrink: 0;
@@ -435,6 +488,7 @@ onUnmounted(() => { generation++ })
   display: flex;
   align-items: center;
   justify-content: center;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
 
   :deep(img) {
     width: 100%;
@@ -442,90 +496,69 @@ onUnmounted(() => { generation++ })
     object-fit: cover;
   }
 
-  .material-symbols-rounded { font-size: 64px; opacity: 0.35; }
+  .material-symbols-rounded { font-size: 40px; opacity: 0.5; }
 }
 
-.artist-hero-info {
-  flex: 1;
+.artist-identity-text {
   min-width: 0;
+
+  h1 {
+    margin: 0;
+    font-size: 24px;
+    font-weight: 700;
+    color: #fff;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.4);
+  }
+
+  p {
+    margin: 2px 0 0;
+    font-size: var(--fs-13);
+    color: rgba(255, 255, 255, 0.82);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 
-/* 名字/统计/按钮同处第一行，按钮靠右；空间不足时自动换行而不是挤压名字 */
-.artist-hero-titleline {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-}
-
-.artist-name {
-  margin: 0;
-  font-size: 26px;
-  font-weight: 700;
-  line-height: 1.2;
-  color: var(--md-on-surface);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.artist-alias {
-  margin: 5px 0 0;
-  font-size: 12px;
-  color: var(--md-on-surface-variant);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.artist-hero-body {
+  padding: 16px 20px 20px;
 }
 
 .artist-stat-chips {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 .artist-stat-chip {
   display: inline-flex;
   align-items: center;
-  height: 22px;
-  padding: 0 10px;
+  height: 30px;
+  padding: 0 14px;
   border-radius: var(--radius-full);
-  border: 1px solid var(--md-outline-variant);
+  border: 1px solid var(--hairline);
   color: var(--md-on-surface-variant);
-  font-size: 11px;
+  font-size: var(--fs-12);
   font-weight: 600;
 }
 
 .artist-brief {
-  margin: 8px 0 0;
-  font-size: 12px;
-  line-height: 1.5;
+  margin: 12px 0 0;
+  font-size: var(--fs-13);
+  line-height: 1.6;
   color: var(--md-on-surface-variant);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 
 .artist-hero-actions {
-  margin-left: auto;
+  margin-top: 14px;
   display: flex;
-  gap: 8px;
-  flex-shrink: 0;
-  align-self: center;
+  gap: 10px;
 
-  /* 局部收窄按钮，避免把第一行撑高（不影响其他页面的 play-all-btn） */
-  .play-all-btn {
-    margin-top: 0;
-    padding: 8px 18px;
-    font-size: 13px;
-  }
+  .play-all-btn { margin-top: 0; }
   .play-all-btn:disabled { opacity: 0.4; pointer-events: none; }
-
-  .artist-follow-btn {
-    padding: 8px 16px;
-    font-size: 13px;
-  }
 }
 
 .artist-follow-btn {
@@ -533,9 +566,9 @@ onUnmounted(() => { generation++ })
   align-items: center;
   gap: 6px;
   padding: 10px 18px;
-  border: 1px solid var(--md-outline-variant);
+  border: 1px solid var(--hairline);
   border-radius: var(--radius-full);
-  font-size: 13px;
+  font-size: var(--fs-13);
   color: var(--md-primary);
 
   &.active { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
@@ -543,51 +576,35 @@ onUnmounted(() => { generation++ })
   .material-symbols-rounded { font-size: 18px; }
 }
 
-// 专辑网格：卡片式，对齐网易云专辑墙
-.artist-album-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
-  gap: 26px 18px;
-  padding: 4px 2px 10px;
-  align-content: start;
-}
-
-/* 空态/错误态占满整行，不占一个格子 */
-.artist-album-grid .state-center {
-  grid-column: 1 / -1;
-}
-
-.artist-album-card {
+// 专辑行
+.artist-album-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  min-width: 0;
+  gap: 4px;
+}
+
+.artist-album-item {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 12px;
+  border-radius: 16px;
   cursor: pointer;
-  transition: transform var(--duration-short, 150ms);
+  transition: background var(--duration-short, 150ms);
 
-  &:hover .artist-album-cover {
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.18);
-  }
-
-  &:hover .artist-album-name {
-    color: var(--md-primary);
-  }
-
-  &:active {
-    transform: scale(0.98);
-  }
+  &:hover { background: var(--md-surface-container); }
 }
 
 .artist-album-cover {
-  width: 100%;
-  aspect-ratio: 1 / 1;
-  border-radius: 10px;
+  width: 56px;
+  height: 56px;
+  border-radius: 12px;
   overflow: hidden;
+  flex-shrink: 0;
   background: var(--md-surface-variant);
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: box-shadow var(--duration-short, 150ms);
 
   :deep(img) {
     width: 100%;
@@ -595,24 +612,25 @@ onUnmounted(() => { generation++ })
     object-fit: cover;
   }
 
-  .material-symbols-rounded { font-size: 32px; opacity: 0.35; }
+  .material-symbols-rounded { font-size: 26px; opacity: 0.4; }
+}
+
+.artist-album-info {
+  flex: 1;
+  min-width: 0;
 }
 
 .artist-album-name {
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 1.35;
-  color: var(--md-on-surface);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  font-size: var(--fs-14);
+  font-weight: 600;
   overflow: hidden;
-  transition: color var(--duration-short, 150ms);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .artist-album-meta {
-  font-size: 12px;
+  margin-top: 2px;
+  font-size: var(--fs-12);
   color: var(--md-on-surface-variant);
-  margin-top: -4px;
 }
 </style>

@@ -1,28 +1,27 @@
 .artist-tabs {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 14px;
+  padding: 4px;
+  border-radius: 24px;
+  background: var(--md-surface-container);
+  margin-bottom: 12px;
 }
 
 .artist-tab {
-  flex: 0 0 auto;
+  flex: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 34px;
-  padding: 0 18px;
-  border-radius: var(--radius-full);
-  background: var(--md-surface-container);
-  font-size: 13px;
-  font-weight: 500;
+  height: 42px;
+  border-radius: 20px;
+  font-size: var(--fs-14);
+  font-weight: 600;
   color: var(--md-on-surface-variant);
   transition: background var(--duration-short, 150ms), color var(--duration-short, 150ms);
 
-  .material-symbols-rounded { font-size: 17px; }
+  .material-symbols-rounded { font-size: 19px; }
 
-  &:hover { background: var(--md-surface-container-high); }
+  &:hover { background: color-mix(in srgb, var(--md-on-surface) 6%, transparent); }
 
   &.active {
     background: var(--md-secondary-container);

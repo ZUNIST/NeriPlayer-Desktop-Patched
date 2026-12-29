@@ -1,6 +1,8 @@
 import { defineConfig, type Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { resolve } from 'path'
+import { BUILD_TARGET, rejectLookbehind } from './tools/vite/oldWebKit'
+import { oldWebKitCss } from './tools/vite/oldWebKitCss'
 
 const amllCoreSrc = resolve(__dirname, 'vendor/applemusic-like-lyrics/packages/core/src')
 
@@ -24,7 +26,8 @@ function revalidateOptimizedDeps(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [vue(), revalidateOptimizedDeps()],
+  plugins: [vue(), revalidateOptimizedDeps(), rejectLookbehind()],
+  css: { postcss: { plugins: oldWebKitCss } },
   resolve: {
     alias: {
       '@': resolve(__dirname, 'src'),
@@ -43,9 +46,7 @@ export default defineConfig({
     entries: ['index.html'],
   },
   build: {
-    // 关闭构建前的自动清空：某些环境对批量删除有硬性拦截（>50 文件），
-    // 增量覆盖同名文件即可，陈旧的 hash 文件由手动清理处理。
-    emptyOutDir: false,
+    target: BUILD_TARGET,
     rollupOptions: {
       output: {
         manualChunks(id) {
@@ -60,6 +61,7 @@ export default defineConfig({
     // 1420 被其它程序占用时 scripts/run-tauri.mjs 会换一个空闲端口，并让 Tauri 打开同一地址
     port: Number(process.env.NERI_DEV_PORT) || 1420,
     strictPort: true,
-    watch: { ignored: ['**/src-tauri/**'] },
+    // 跑测试时写进 coverage 的报告不是源码，不能让打开着的开发版跟着刷新
+    watch: { ignored: ['**/src-tauri/**', '**/coverage/**'] },
   },
 })

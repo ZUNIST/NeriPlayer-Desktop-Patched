@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { DomLyricPlayer, type LyricLineMouseEvent } from '@amll-core/lyric-player/dom/index.ts'
 import type {
   LyricLine as AmllLyricLine,
@@ -12,8 +12,12 @@ import type {
 import { cancelFrame, scheduleFrame } from '@/utils/frameLoop'
 import { useSettingsStore } from '@/stores/settings'
 import { useI18n } from 'vue-i18n'
+import { afterPageLeaves } from '@/modules/layout/afterPageLeaves'
+import { visibleLyricTranslation } from '@/modules/lyrics/lyricsFormat'
+import { LineSizes } from '@/modules/lyrics/lineSizes'
 import { writeText } from '@tauri-apps/plugin-clipboard-manager'
 import ContextMenu from '@/components/ui/ContextMenu.vue'
+import LyricShareDialog from '@/components/LyricShareDialog.vue'
 import {
   createContextMenuItem,
   type ContextMenuActionItem,
@@ -45,10 +49,21 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{ seek: [timeMs: number] }>()
 
+/** 歌词分享弹窗：右键菜单打开，勾选要导出的句子 */
+const shareOpen = ref(false)
+const shareLineIndex = ref(-1)
+const shareLines = computed(() => props.lyrics.map((line, index) => ({
+  index,
+  text: displayText(line),
+  translation: visibleLyricTranslation(line),
+  roman: line.roman?.trim() || (line.words ?? []).map(word => (word as RichPlayerLyricWord).romanWord?.trim()).filter(Boolean).join(' '),
+})))
+
 const hostRef = ref<HTMLDivElement>()
 const isLayoutReady = ref(false)
 const displayControlsHidden = ref(false)
 let lyricPlayer: DomLyricPlayer | null = null
+let lineSizes = new LineSizes<DomLyricPlayer['currentLyricGroups'][number]>()
 let rafId = 0
 let layoutFrameId = 0
 let layoutSyncToken = 0
@@ -88,7 +103,9 @@ type RichPlayerLyricWord = PlayerLyricWord & {
   ruby?: PlayerRubyWord[]
 }
 
-const hasTranslation = computed(() => props.lyrics.some(line => line.translation?.trim()))
+const translations = computed(() => props.lyrics.map(visibleLyricTranslation))
+const hasTranslation = computed(() => translations.value.some(Boolean))
+const translationNotice = ref(false)
 const hasRomanization = computed(() => props.lyrics.some(line =>
   line.roman?.trim() || line.words?.some(word => (word as RichPlayerLyricWord).romanWord?.trim()),
 ))
@@ -108,6 +125,33 @@ const effectiveTimeMs = computed(() => {
 })
 
 const amllTimeMs = computed(() => Math.max(0, effectiveTimeMs.value + offsetMs.value))
+
+const currentLineIndex = computed(() => {
+  let left = 0, right = props.lyrics.length
+  while (left < right) {
+    const middle = (left + right) >>> 1
+    if (props.lyrics[middle]!.startMs <= amllTimeMs.value) left = middle + 1
+    else right = middle
+  }
+  return left - 1
+})
+const currentTranslation = computed(() => {
+  const index = currentLineIndex.value
+  const line = props.lyrics[index]
+  if (!line || (line.durationMs > 0 && amllTimeMs.value >= line.startMs + line.durationMs)) return ''
+  return translations.value[index] ?? ''
+})
+
+/** Toggle source-provided translations and explain gaps without changing playback time. */
+function toggleTranslation() {
+  settings.showTranslation = !settings.showTranslation
+  translationNotice.value = settings.showTranslation && !currentTranslation.value
+}
+
+watch([currentLineIndex, () => props.lyrics], () => {
+  translationNotice.value = false
+})
+watch(() => settings.showTranslation, enabled => { if (!enabled) translationNotice.value = false })
 
 function displayText(line: PlayerLyricLine): string {
   if (line.text) return line.text
@@ -264,6 +308,7 @@ function buildTimedWords(line: PlayerLyricLine): AmllLyricWord[] {
     .map(toAmllWord)
 }
 
+/** Adapt one lyric row to AMLL timing and the effective translation/romanization preferences. */
 function toAmllLine(line: PlayerLyricLine): AmllLyricLine {
   const startTime = Math.max(0, Math.round(line.startMs))
   const fallbackEndTime = Math.max(startTime + 1, Math.round(line.startMs + line.durationMs))
@@ -284,7 +329,7 @@ function toAmllLine(line: PlayerLyricLine): AmllLyricLine {
 
   return {
     words,
-    translatedLyric: settings.showTranslation ? (line.translation || '') : '',
+    translatedLyric: settings.showTranslation ? visibleLyricTranslation(line) : '',
     romanLyric: settings.showRomanization ? (line.roman || '') : '',
     startTime,
     endTime,
@@ -410,6 +455,7 @@ const lyricMenuItems = computed<ContextMenuItem[]>(() => {
   const items: ContextMenuItem[] = lyricMenu.value.index >= 0 ? [
     createContextMenuItem(t('lyrics.copy_line'), { id: 'copy-line', icon: 'content_copy' }),
     createContextMenuItem(t('lyrics.copy_all'), { id: 'copy-all', icon: 'copy_all' }),
+    createContextMenuItem(t('lyrics.select_lines'), { id: 'select-lines', icon: 'checklist' }),
     createContextMenuItem(t('lyrics.seek_here'), { id: 'seek', icon: 'play_arrow' }),
   ] : []
   if (hasTranslation.value || hasRomanization.value) {
@@ -423,6 +469,11 @@ const lyricMenuItems = computed<ContextMenuItem[]>(() => {
 async function handleLyricMenuClick(item: ContextMenuActionItem): Promise<void> {
   const index = lyricMenu.value.index
   lyricMenu.value.show = false
+  if (item.id === 'select-lines') {
+    shareLineIndex.value = index
+    shareOpen.value = true
+    return
+  }
   if (item.id === 'hide-display-controls') {
     displayControlsHidden.value = true
     return
@@ -566,6 +617,7 @@ function syncMountedGroupSizes(refreshMasks = false): boolean {
 function forceLayoutAtCurrentTime(refreshMasks = false): boolean {
   if (!lyricPlayer) return false
   const hasPlayerSize = syncPlayerElementSize()
+  lineSizes.estimate(lyricPlayer.currentLyricGroups, lyricPlayer.size)
   const time = Math.max(0, Math.round(amllTimeMs.value))
 
   lyricPlayer.setCurrentTime(time, true)
@@ -672,31 +724,43 @@ function stopResizeObserver(): void {
   resizeObserver = null
 }
 
+function mountLyricPlayer(): void {
+  if (!hostRef.value || lyricPlayer) return
+
+  lyricPlayer = new DomLyricPlayer()
+  lineSizes = new LineSizes()
+  lyricPlayer.lyricGroupSize = lineSizes
+  // AMLL 默认把每行开始时间最多提前 600ms，行会在唱到之前就高亮滚动；
+  // Android 按原始时间轴切行，偏移量也是按原始时间轴标定的
+  lyricPlayer.setOptimizeOptions({ tryAdvanceStartTime: false })
+  lyricPlayer.addEventListener('line-click', onLineClick as EventListener)
+  lyricPlayer.addEventListener('line-contextmenu', onLineContextMenu as EventListener)
+  hostRef.value.appendChild(lyricPlayer.getElement())
+  wakeTarget = hostRef.value
+  for (const type of WAKE_EVENTS) {
+    wakeTarget.addEventListener(type, wakeFrameLoop, { passive: true })
+  }
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  document.fonts?.addEventListener?.('loadingdone', onFontsLoaded)
+  window.addEventListener('focus', syncForeground)
+
+  startResizeObserver()
+  reloadLyrics()
+}
+
+// 建歌词行、量行高都很重。播放页展开时先让页面画出来、滑动交给合成器（见 playOncePainted），歌词随后补上
+let mountFrame = 0
+let mountTimer: ReturnType<typeof setTimeout> | undefined
+
 onMounted(() => {
-  nextTick(() => {
-    if (!hostRef.value || lyricPlayer) return
-
-    lyricPlayer = new DomLyricPlayer()
-    // AMLL 默认把每行开始时间最多提前 600ms，行会在唱到之前就高亮滚动；
-    // Android 按原始时间轴切行，偏移量也是按原始时间轴标定的
-    lyricPlayer.setOptimizeOptions({ tryAdvanceStartTime: false })
-    lyricPlayer.addEventListener('line-click', onLineClick as EventListener)
-    lyricPlayer.addEventListener('line-contextmenu', onLineContextMenu as EventListener)
-    hostRef.value.appendChild(lyricPlayer.getElement())
-    wakeTarget = hostRef.value
-    for (const type of WAKE_EVENTS) {
-      wakeTarget.addEventListener(type, wakeFrameLoop, { passive: true })
-    }
-    document.addEventListener('visibilitychange', onVisibilityChange)
-    document.fonts?.addEventListener?.('loadingdone', onFontsLoaded)
-    window.addEventListener('focus', syncForeground)
-
-    startResizeObserver()
-    reloadLyrics()
+  mountFrame = requestAnimationFrame(() => {
+    mountFrame = requestAnimationFrame(() => { mountTimer = setTimeout(mountLyricPlayer) })
   })
 })
 
 onUnmounted(() => {
+  cancelAnimationFrame(mountFrame)
+  clearTimeout(mountTimer)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   document.fonts?.removeEventListener?.('loadingdone', onFontsLoaded)
   window.removeEventListener('focus', syncForeground)
@@ -711,8 +775,11 @@ onUnmounted(() => {
 
   lyricPlayer.removeEventListener('line-click', onLineClick as EventListener)
   lyricPlayer.removeEventListener('line-contextmenu', onLineContextMenu as EventListener)
-  lyricPlayer.dispose()
+  // 收起播放页时歌词停在最后一刻，跟着页面一起滑下去
+  const leaving = lyricPlayer
   lyricPlayer = null
+  leaving.pause()
+  afterPageLeaves(() => leaving.dispose())
 })
 
 watch(() => props.lyrics, () => {
@@ -790,27 +857,29 @@ watch(() => props.seekSeq, (seq, oldSeq) => {
         type="button"
         class="lyrics-display-toggle"
         :class="{ active: settings.showTranslation }"
-        :title="t('settings.show_translation')"
+        :title="t(settings.showTranslation ? 'lyrics.hide_translation' : 'settings.show_translation')"
         :aria-label="t('settings.show_translation')"
         :aria-pressed="settings.showTranslation"
-        @click.stop="settings.showTranslation = !settings.showTranslation"
+        @click.stop="toggleTranslation"
       >
+        <!-- 开关状态由高亮和 aria-pressed 表达，文字固定，避免按钮宽度随状态跳动 -->
         <span class="material-symbols-rounded" aria-hidden="true">translate</span>
-        <span>{{ t('player.lyrics_editor_translation') }}</span>
+        <span>{{ t('lyrics.translation_chip') }}</span>
       </button>
       <button
         v-if="hasRomanization"
         type="button"
         class="lyrics-display-toggle"
         :class="{ active: settings.showRomanization }"
-        :title="t('settings.show_romanization')"
+        :title="t(settings.showRomanization ? 'lyrics.hide_romanization' : 'settings.show_romanization')"
         :aria-label="t('settings.show_romanization')"
         :aria-pressed="settings.showRomanization"
         @click.stop="settings.showRomanization = !settings.showRomanization"
       >
         <span class="material-symbols-rounded" aria-hidden="true">record_voice_over</span>
-        <span>{{ t('player.lyrics_editor_romanization') }}</span>
+        <span>{{ t('lyrics.romanization_chip') }}</span>
       </button>
+      <span v-if="translationNotice" class="translation-notice" role="status">{{ t('lyrics.translation_unavailable_here') }}</span>
     </div>
   </div>
   <ContextMenu
@@ -821,9 +890,16 @@ watch(() => props.seekSeq, (seq, oldSeq) => {
     @update:open="lyricMenu.show = $event"
     @click="handleLyricMenuClick"
   />
+  <LyricShareDialog
+    v-model:open="shareOpen"
+    :lines="shareLines"
+    :initial-index="shareLineIndex"
+  />
 </template>
 
 <style scoped lang="scss">
+@use '@/styles/np-panel.scss' as np;
+
 .lyrics-view {
   // 页面缩放会缩小 CSS 视口，补回比例以让歌词跟随整页一起缩放
   --amll-lp-font-size: calc(max(5vh * var(--app-ui-scale, 1), 2.5vw * var(--app-ui-scale, 1), 12px) * var(--lyric-font-scale, 1));
@@ -846,13 +922,28 @@ watch(() => props.seekSeq, (seq, oldSeq) => {
   padding: 4px;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
-  backdrop-filter: blur(20px);
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.12);
   opacity: 0;
   pointer-events: none;
   transform: translate(-50%, 6px);
   transition: opacity 180ms ease, transform 180ms ease;
+  @include np.panel;
+}
+
+.translation-notice {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(340px, 70vw);
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(20, 20, 24, 0.9);
+  color: white;
+  font-size: var(--fs-12);
+  line-height: 1.5;
+  text-align: center;
 }
 
 .lyrics-view:hover .lyrics-display-controls {
@@ -879,7 +970,7 @@ watch(() => props.seekSeq, (seq, oldSeq) => {
   background: transparent;
   color: rgba(255, 255, 255, 0.6);
   font: inherit;
-  font-size: 13px;
+  font-size: var(--fs-13);
   font-weight: 600;
   line-height: 20px;
   white-space: nowrap;

@@ -26,13 +26,16 @@ async function load(path, dependencies = {}) {
   try { return await import(`data:text/javascript;base64,${Buffer.from(`const deps = globalThis[${JSON.stringify(key)}];\n${compiled}`).toString('base64')}`) }
   finally { delete globalThis[key] }
 }
+const decimalId = await load(new URL('../src/utils/compat/decimalId.ts', import.meta.url))
 const parser = await load(parserPath, {
+  '@/utils/compat/decimalId': decimalId,
   // 解析器只做 URL 规整；尺寸参数由展示层决定，测试里透传
   '@/utils/trackCover': { COVER_SIZE_LIST: 300, withCoverSize: (url) => url },
 })
 const { NETEASE_HOME_SECTIONS, normalizeHomeSection } = parser
-const sources = ['personal_radar', 'radar_playlists', 'daily_recommend', 'private_fm', 'top_soaring', 'personalized_new_songs', 'top_hot', 'top_new', 'personalized', 'daily_resource', 'high_quality', 'hot_playlists', 'acg_playlists']
-const privateSources = ['daily_recommend', 'private_fm', 'daily_resource']
+const neteaseFailure = await load(new URL('../src/modules/search/neteaseFailure.ts', import.meta.url))
+const sources = ['daily_recommend', 'personal_radar', 'radar_playlists', 'top_soaring', 'personalized_new_songs', 'top_hot', 'top_new', 'personalized', 'daily_resource', 'high_quality', 'hot_playlists', 'acg_playlists']
+const privateSources = ['daily_recommend', 'daily_resource']
 const song = (id = 1, overrides = {}) => ({ id, name: `歌曲 ${id}`, ar: [{ id: 3, name: '甲' }, { id: 4, name: '乙' }], al: { id: 5, name: '专辑', picUrl: 'http://cover.test/song.jpg' }, dt: 123000, ...overrides })
 const playlist = (id = 1, overrides = {}) => ({ id, name: `歌单 ${id}`, picUrl: 'http://cover.test/playlist.jpg', trackCount: 12, ...overrides })
 const rawFor = source => ({ code: 200, result: source === 'radar_playlists' || ['personalized', 'daily_resource', 'high_quality', 'hot_playlists', 'acg_playlists'].includes(source) ? [playlist(1, { name: source })] : [song(1, { name: source })] })
@@ -48,7 +51,7 @@ async function runtime(options = {}) {
   globalThis.localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) }
   let active = 0, maxActive = 0
   const module = await load(storePath, {
-    pinia, vue, '@/modules/library/neteaseHome': parser,
+    pinia, vue, '@/modules/library/neteaseHome': parser, '@/modules/search/neteaseFailure': neteaseFailure,
     '@tauri-apps/api/core': { invoke: async (command, args) => {
       calls.push({ command, args }); active++; maxActive = Math.max(maxActive, active)
       try { return options.invoke ? await options.invoke(command, args) : rawFor(args.source) }
@@ -175,7 +178,7 @@ try {
     assert.equal(JSON.stringify(r.store.sections).includes('旧账号'), false)
     block = false; account = '新账号'
     await r.store.refresh(true, 'nickname|avatar|1')
-    assert.equal(r.calls.length, before + 13); assert.equal(r.store.sections.daily_recommend.songs[0].title, '新账号')
+    assert.equal(r.calls.length, before + sources.length); assert.equal(r.store.sections.daily_recommend.songs[0].title, '新账号')
   }
   {
     const r = await runtime(); await r.store.refresh(false, '')

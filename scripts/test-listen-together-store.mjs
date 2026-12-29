@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
 import * as vue from 'vue'
 import ts from 'typescript'
+import { loadServerModules } from './server-module-loader.mjs'
+import { loadSourceModules } from './source-module-loader.mjs'
 
 const sourceRoot = new URL('../src/stores/listenTogether/', import.meta.url)
 const indexSource = await readFile(new URL('index.ts', sourceRoot), 'utf8')
-const playerSource = await readFile(new URL('../src/stores/player.ts', import.meta.url), 'utf8')
+// player store 拆成 player.ts 与 player/ 下的切片，拼接全部源码后按名称查找实现
+const playerDir = new URL('../src/stores/player/', import.meta.url)
+const playerFiles = [new URL('../src/stores/player.ts', import.meta.url),
+  ...(await readdir(playerDir)).filter(name => name.endsWith('.ts')).sort().map(name => new URL(name, playerDir))]
+const playerSource = (await Promise.all(playerFiles.map(file => readFile(file, 'utf8')))).join('\n')
 const playerParsed = ts.createSourceFile('player.ts', playerSource, ts.ScriptTarget.ES2022, true)
 const playerCommandFunctions = new Map()
 let resolvedBiliTargetFunction
@@ -91,13 +97,19 @@ async function loadHelper(url) {
   return pending
 }
 
+// 依赖 Vue、Tauri 与假时钟的 store 切片随每个 harness 和 index.ts 一起加载；其余相对导入仍按纯 helper 共享
+const storeSliceSpecifiers = ['./outbound', './playerWatch', './keepalive']
+const storeSliceSources = Object.fromEntries(await Promise.all(storeSliceSpecifiers.map(async specifier =>
+  [specifier, await readFile(new URL(`${specifier}.ts`, sourceRoot), 'utf8')])))
 const helperDependencies = {}
-for (const specifier of runtimeImports(indexSource).filter(specifier => specifier.startsWith('.'))) {
+for (const specifier of new Set([indexSource, ...Object.values(storeSliceSources)].flatMap(runtimeImports))) {
+  if (!specifier.startsWith('.') || storeSliceSpecifiers.includes(specifier)) continue
   helperDependencies[specifier] = await loadHelper(new URL(`${specifier}.ts`, sourceRoot))
 }
 const protocol = helperDependencies['./protocol']
 const mapper = helperDependencies['./mapper']
-const { resolvePlaybackQueueStartIndex } = await loadHelper(new URL('../../modules/playback/playbackQueue.ts', sourceRoot))
+const playbackQueue = await loadHelper(new URL('../../modules/playback/playbackQueue.ts', sourceRoot))
+const { resolvePlaybackQueueStartIndex } = playbackQueue
 const { buildPersistedPlaybackQueue, restorePersistedPlaybackQueue } = await loadHelper(new URL('../../modules/playback/playerState.ts', sourceRoot))
 
 async function flush() {
@@ -198,7 +210,7 @@ async function harness(options = {}) {
   const markSource = source => commandSource.markCommandSource(source ?? 'local')
   const clone = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value))
   const player = vue.reactive({
-    queue: [], queueIndex: -1, currentTrack: null, hasPlaybackSession: false, isPlaying: false, isLoadingAudio: false,
+    queue: [], queueEpoch: 0, queueIndex: -1, currentTrack: null, hasPlaybackSession: false, isPlaying: false, isLoadingAudio: false,
     positionMs: 0, repeatMode: 'off', shuffleEnabled: false,
     lastCommandSource, lastCommandSequence,
     lastSeekCommand,
@@ -285,11 +297,18 @@ async function harness(options = {}) {
     '@/stores/toast': { useToastStore: () => ({ error: message => toasts.push(message), show: message => notices.push(message), success() {} }) },
     '@/i18n': { default: { global: { t: key => key } } },
     '@/utils/logger': { createLogger: () => Object.fromEntries(['debug', 'warn', 'error'].map(level => [level, (...args) => logs.push({ level, args })])) },
+    '@/utils/compat/uuid': { randomUuid: () => crypto.randomUUID() },
+    '@/modules/playback/playbackQueue': playbackQueue,
+    '@/modules/playback/streamTrust': await loadHelper(new URL('../../modules/playback/streamTrust.ts', sourceRoot)),
+    ...loadServerModules(),
     ...helperDependencies,
     timers, storage: { getItem: () => '11111111-1111-4111-8111-111111111111', setItem() {} },
   }
-  const module = await loadSource(indexSource, dependencies,
-    'const { Date, setTimeout, clearTimeout, setInterval, clearInterval } = __deps.timers; const localStorage = __deps.storage;')
+  const runtimeGlobals = 'const { Date, setTimeout, clearTimeout, setInterval, clearInterval } = __deps.timers; const localStorage = __deps.storage;'
+  for (const specifier of storeSliceSpecifiers) {
+    dependencies[specifier] = await loadSource(storeSliceSources[specifier], dependencies, runtimeGlobals)
+  }
+  const module = await loadSource(indexSource, dependencies, runtimeGlobals)
   const scope = vue.effectScope()
   const store = scope.run(() => module.useListenTogetherStore())
   player.moveQueueItem = new Function(
@@ -360,6 +379,17 @@ await test('welcome applies playback and accepts position supplements without re
   await h.message({ type: 'room_state_updated', state: room([wireTrack(2)], { roomId: 'DEF234', version: 8 }) })
   assert.equal(h.playback.length, count)
   assert.equal(h.store.roomState.value.version, 5)
+})
+
+await test('a room queue that takes over is told apart from edits to the current one', async h => {
+  h.player.queue = [{ id: 'netease:91' }, { id: 'netease:92' }]
+  await h.join()
+  await h.message({ type: 'welcome', state: room([wireTrack(1), wireTrack(2)], { version: 5 }), role: 'listener' })
+  const epoch = h.player.queueEpoch
+  assert.ok(epoch > 0)
+  await h.message({ type: 'room_state_updated', state: room([wireTrack(1), wireTrack(2), wireTrack(3)], { version: 6 }) })
+  assert.equal(h.player.queue.length, 3)
+  assert.equal(h.player.queueEpoch, epoch)
 })
 
 await test('late WebSocket messages and disconnects cannot override a newer connection', async h => {
@@ -521,6 +551,75 @@ await test('remote mode updates after a local command do not echo back as member
   assert.ok(!h.commands.slice(baseline).some(entry => entry.command === 'lt_send_event'),
     'synchronous room queue and mode writes must not be reported as local controls')
 })
+
+/** 房主暂停在第一首；返回取之后发给房间的事件的函数 */
+async function pausedHost(h) {
+  h.player.queue.push(mapper.ltTrackToTrackInfo(wireTrack(1)), mapper.ltTrackToTrackInfo(wireTrack(2)))
+  h.player.queueIndex = 0
+  h.player.currentTrack = h.player.queue[0]
+  await h.create()
+  await h.message({ type: 'welcome', role: 'controller', state: room([wireTrack(1), wireTrack(2)]) })
+  await h.timers.advance(4_000)
+  h.player.isPlaying = false
+  await flush()
+  let seen = h.commands.length
+  return () => {
+    const events = h.commands.slice(seen).filter(entry => entry.command === 'lt_send_event').map(entry => entry.args.event)
+    seen = h.commands.length
+    return events
+  }
+}
+const memberRequest = (h, type) => h.message({ type: 'member_control_requested', track: wireTrack(1),
+  causedBy: { userUuid: 'listener', type, eventId: `member-${type}` } })
+const hostTest = (name, run) => test(name, Object.assign(run, { options: { role: 'controller' } }))
+
+// 暂停中换音质、地址失效后，继续播放要重新装载，可能失败或自动换到下一首：只能把房主的实际情况告诉房间
+for (const [outcome, applyResume, expected] of [
+  ['plays', player => { player.isPlaying = true }, ['PLAY', 'netease:1', 'playing']],
+  ['fails to load', () => {}, ['HEARTBEAT', 'netease:1', 'paused']],
+  ['moves on to the next song', player => {
+    Object.assign(player, { queueIndex: 1, currentTrack: player.queue[1], isPlaying: true })
+  }, ['SET_TRACK', 'netease:2', true]],
+]) {
+  await hostTest(`a member play request reports the real state when the controller ${outcome}`, async h => {
+    const sent = await pausedHost(h)
+    h.player.resume = async () => { applyResume(h.player) }
+    await memberRequest(h, 'REQUEST_PLAY')
+    await flush()
+    assert.deepEqual(sent().map(event => [event.type, event.track.stableKey, event.state ?? event.shouldPlay]), [expected])
+  })
+}
+
+await hostTest('a member play request does not announce a load the controller has yet to finish', async h => {
+  const sent = await pausedHost(h)
+  const load = deferred()
+  h.playGates.push(load)
+  void h.player.play(h.player.currentTrack, 'local', 0)
+  await flush()
+  await memberRequest(h, 'REQUEST_PLAY')
+  await flush()
+  assert.equal(h.player.isLoadingAudio, true)
+  assert.deepEqual(sent().map(event => event.type), [])
+  load.resolve()
+  await flush()
+  assert.deepEqual(sent().map(event => event.type), ['PLAY'])
+})
+
+for (const [request, command, expected] of [['REQUEST_PAUSE', 'resume', 'PLAY'], ['REQUEST_PLAY', 'pause', 'PAUSE']]) {
+  await hostTest(`a controller ${command} is still reported after a member ${request}`, async h => {
+    const sent = await pausedHost(h)
+    await h.player.resume('local')
+    if (request === 'REQUEST_PLAY') await h.player.pause('local')
+    await flush()
+    await h.timers.advance(4_000)
+    await memberRequest(h, request)
+    await h.timers.advance(4_000)
+    sent()
+    await h.player[command]('local')
+    await flush()
+    assert.deepEqual(sent().map(event => event.type), [expected])
+  })
+}
 
 for (const requestType of ['REQUEST_SET_TRACK', 'REQUEST_SET_QUEUE']) {
   const supersededMemberLoad = async h => {
@@ -893,13 +992,13 @@ async function metadataEnrichingBiliRoom(h, queue) {
   const helpers = await loadHelper(new URL('../../modules/playback/biliVideoSkip.ts', sourceRoot))
   const runtimeTarget = vue.ref(null)
   const applyResolvedTarget = new Function('currentTrack', 'currentBiliVideoSkipTarget',
-    'normalizeBiliVideoSkipTarget', 'isBiliVideoSkipTrack', 'useListenTogetherStore', 'savePlayerState', `
+    'normalizeBiliVideoSkipTarget', 'isBiliVideoSkipTrack', 'biliSponsorBlockTarget', 'useListenTogetherStore', 'savePlayerState', `
       const playbackRequestToken = 1, biliVideoSkipRequestToken = 1
-      const biliVideoSkipTracker = { reset() {} }
+      const biliVideoSkipTracker = { reset() {} }, biliSponsorBlock = { resolve() {} }
       ${resolvedBiliTargetCode}
       return applyResolvedBiliVideoSkipTarget
     `)(vue.toRef(h.player, 'currentTrack'), runtimeTarget,
-      helpers.normalizeBiliVideoSkipTarget, helpers.isBiliVideoSkipTrack,
+      helpers.normalizeBiliVideoSkipTarget, helpers.isBiliVideoSkipTrack, helpers.biliSponsorBlockTarget,
       () => vue.proxyRefs(h.store), () => {})
   const play = h.player.play
   h.player.play = async (track, ...args) => {
@@ -969,7 +1068,9 @@ async function sharedNeteaseFallback(h, tracks = [wireTrack(1)]) {
     youtubeQuality: 'high', neteaseAutoSourceSwitch: true }
   const sourceCommands = []
   const source = await readFile(new URL('../../modules/playback/playbackSource.ts', sourceRoot), 'utf8')
+  const failure = await loadHelper(new URL('../../modules/playback/playbackFailure.ts', sourceRoot))
   const { PlaybackUrlResolver } = await loadSource(source, {
+    ...loadServerModules(),
     '@tauri-apps/api/core': { invoke: async (command, args) => {
       sourceCommands.push({ command, args })
       if (command === 'get_netease_song_url') {
@@ -983,8 +1084,12 @@ async function sharedNeteaseFallback(h, tracks = [wireTrack(1)]) {
       return { url: biliUrl, bandwidth: 128_000, codecs: 'mp4a.40.2', quality_key: 'high',
         candidates: [], bvid: 'BVfallback', cid: 12 }
     } },
-    '@/stores/listenTogether/mapper': mapper,
-    './playbackFailure': await loadHelper(new URL('../../modules/playback/playbackFailure.ts', sourceRoot)),
+    './streamTrust': await loadHelper(new URL('../../modules/playback/streamTrust.ts', sourceRoot)),
+    './playbackFailure': failure,
+    ...loadSourceModules(['./mods/modAudio', '@/modules/mods/source/cacheKey', '@/modules/mods/songRef'], {
+      '@tauri-apps/api/core': { invoke: command => assert.fail(`unexpected mod request: ${command}`) },
+      '@/modules/playback/playbackFailure': failure,
+    }, '@/modules/playback/playbackSource'),
   })
   const resolver = new PlaybackUrlResolver()
   const play = h.player.play
