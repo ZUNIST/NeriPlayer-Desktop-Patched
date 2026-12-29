@@ -3142,7 +3142,7 @@ dependencies = [
 
 [[package]]
 name = "neri-common"
-version = "1.0.0"
+version = "26.12.36167"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3170,14 +3170,14 @@ dependencies = [
 
 [[package]]
 name = "neri-dnssd"
-version = "1.0.0"
+version = "26.12.36167"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "neri-lanltw"
-version = "1.0.0"
+version = "26.12.36167"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -3199,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "neri-library"
-version = "1.0.0"
+version = "26.12.36167"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "neri-listentogether"
-version = "1.0.0"
+version = "26.12.36167"
 dependencies = [
  "futures-util",
  "log",
@@ -3257,7 +3257,7 @@ dependencies = [
 
 [[package]]
 name = "neri-mod"
-version = "1.0.0"
+version = "26.12.36167"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3292,7 +3292,7 @@ dependencies = [
 
 [[package]]
 name = "neri-model"
-version = "1.0.0"
+version = "26.12.36167"
 dependencies = [
  "base64 0.22.1",
  "prost",
@@ -3306,7 +3306,7 @@ dependencies = [
 
 [[package]]
 name = "neri-neural"
-version = "1.0.0"
+version = "26.12.36167"
 dependencies = [
  "cc",
  "hex",
@@ -3326,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "neri-platform"
-version = "1.0.0"
+version = "26.12.36167"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -3363,7 +3363,7 @@ dependencies = [
 
 [[package]]
 name = "neri-playback"
-version = "1.0.0"
+version = "26.12.36167"
 dependencies = [
  "aes",
  "alsa",
@@ -3405,7 +3405,7 @@ dependencies = [
 
 [[package]]
 name = "neri-player-desktop"
-version = "1.0.0"
+version = "26.12.36167"
 dependencies = [
  "auto-launch",
  "base64 0.22.1",
@@ -3472,7 +3472,7 @@ dependencies = [
 
 [[package]]
 name = "neri-update"
-version = "1.0.0"
+version = "26.12.36167"
 dependencies = [
  "base64 0.22.1",
  "futures-util",

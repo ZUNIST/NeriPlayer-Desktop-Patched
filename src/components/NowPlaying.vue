@@ -61,11 +61,12 @@ import { useHoverPopover } from '@/composables/useHoverPopover'
 import { writeClipboardText } from '@/utils/clipboard'
 import { playbackSessionTrackKey } from '@/modules/playback/playbackRequest'
 import { accentBackdropColor, buildDynamicColorVars, type DynamicColorVars } from './now-playing/dynamicColors'
-import { formatSleepRemaining, playbackSourceIconFor, playbackSourceLabelFor } from './now-playing/nowPlayingHelpers'
+import { playbackSourceIconFor, playbackSourceLabelFor } from './now-playing/nowPlayingHelpers'
 import { provideNowPlayingSheetContext } from './now-playing/sheetContext'
 import { useTrackNavigation } from './now-playing/useTrackNavigation'
 import { useAudioInfoRow } from './now-playing/useAudioInfoRow'
 import { useAudioQuality } from './now-playing/useAudioQuality'
+import { useCurrentTrackDownload } from './now-playing/useCurrentTrackDownload'
 import { useNowPlayingContextMenu } from './now-playing/useNowPlayingContextMenu'
 import { useNowPlayingCover } from './now-playing/useNowPlayingCover'
 import { useShuffleModeButton } from '@/composables/useShuffleModeButton'
@@ -99,6 +100,7 @@ const nowPlayingIpc: NowPlayingIpc = {
   parseLrc: content => invoke<unknown[]>('parse_lrc_content', { content }),
   search: (query, platform) => invoke<InfoSearchResult[]>('search', { query, platform }),
   getNeteaseSongDetail: songId => invoke<NeteaseSongDetail | null>('get_netease_song_detail', { songId }),
+  getNeteaseArtistDetail: artistId => invoke<unknown>('get_netease_artist_detail', { artistId }),
   resolveYoutubeCreators: artist => invoke<YoutubeCreator[]>('resolve_youtube_creators', { artist }),
 }
 
@@ -116,16 +118,22 @@ const showKaraokePanel = ref(false)
 const karaoke = useKaraokeStore()
 const showComments = ref(false)
 const commentTarget = computed(() => resolveCommentTarget(player.currentTrack))
-const showSleepMenu = ref(false)
 const volumeWrapRef = ref<HTMLDivElement>()
 const volumeHover = useHoverPopover(volumeWrapRef, {
   isOpen: () => showVolumeSlider.value,
-  // 队列、睡眠定时、音效面板开着时不靠悬停把它们挤掉，仍可点按钮切换
-  canOpen: () => !showQueue.value && !showSleepMenu.value && !showAudioFxPanel.value && !showKaraokePanel.value && !showAddToPlaylist.value,
+  // 队列、音效面板开着时不靠悬停把它们挤掉，仍可点按钮切换
+  canOpen: () => !showQueue.value && !showAudioFxPanel.value && !showKaraokePanel.value && !showAddToPlaylist.value,
   open: () => { closeToolbarPopovers('volume'); showVolumeSlider.value = true },
   close: () => { showVolumeSlider.value = false },
 })
 const showMoreSheet = ref(false)
+const {
+  isCurrentDownloading,
+  downloadActionIcon,
+  downloadActionLabel,
+  downloadActionDisabled,
+  handleDownloadAction,
+} = useCurrentTrackDownload(showMoreSheet)
 const showLtPanel = ref(false)
 const isTrackSwitchAnimating = ref(false)
 const trackSwitchDirection = ref<'prev' | 'next' | 'neutral'>('neutral')
@@ -279,27 +287,6 @@ function openAddToPlaylist() {
   }, undefined, addToPlaylistAbort.signal)
 }
 
-// 睡眠定时器选项
-const sleepOptions = computed(() => [
-  { label: t('player.sleep_15'), value: 15 },
-  { label: t('player.sleep_30'), value: 30 },
-  { label: t('player.sleep_45'), value: 45 },
-  { label: t('player.sleep_60'), value: 60 },
-  { label: t('player.sleep_90'), value: 90 },
-  { label: t('player.sleep_end_of_track'), value: -1 },
-  { label: t('player.sleep_end_of_queue'), value: -2 },
-])
-
-function handleSleepOption(value: number) {
-  if (value === -1) {
-    player.startSleepTimerEndOfTrack()
-  } else if (value === -2) {
-    player.startSleepTimerEndOfQueue()
-  } else {
-    player.startSleepTimer(value)
-  }
-}
-
 const nowPlayingTrackKey = computed(() => (
   playbackSessionTrackKey(
     player.hasPlaybackSession,
@@ -331,31 +318,27 @@ const controlsPulseClass = computed(() => (
 const isVisualBeatActive = computed(() => isTrackSwitchAnimating.value)
 const cardCoverRef = ref<HTMLDivElement>()
 
-function closeToolbarPopovers(except?: 'queue' | 'sleep' | 'volume' | 'audiofx' | 'karaoke' | 'add') {
+function closeToolbarPopovers(except?: 'queue' | 'volume' | 'audiofx' | 'karaoke' | 'add') {
   if (except !== 'queue') showQueue.value = false
-  if (except !== 'sleep') showSleepMenu.value = false
   if (except !== 'volume') showVolumeSlider.value = false
   if (except !== 'audiofx') showAudioFxPanel.value = false
   if (except !== 'karaoke') showKaraokePanel.value = false
   if (except !== 'add') showAddToPlaylist.value = false
 }
 
-function toggleToolbarPanel(panel: 'sleep' | 'volume' | 'audiofx' | 'karaoke' | 'add') {
-  const nextOpen = panel === 'sleep'
-    ? !showSleepMenu.value
-    : panel === 'volume'
-      ? !showVolumeSlider.value
-      : panel === 'audiofx'
-        ? !showAudioFxPanel.value
-        : panel === 'karaoke'
-          ? !showKaraokePanel.value
-          : !showAddToPlaylist.value
+function toggleToolbarPanel(panel: 'volume' | 'audiofx' | 'karaoke' | 'add') {
+  const nextOpen = panel === 'volume'
+    ? !showVolumeSlider.value
+    : panel === 'audiofx'
+      ? !showAudioFxPanel.value
+      : panel === 'karaoke'
+        ? !showKaraokePanel.value
+        : !showAddToPlaylist.value
 
   closeToolbarPopovers(nextOpen ? panel : undefined)
 
   if (!nextOpen) return
-  if (panel === 'sleep') showSleepMenu.value = true
-  else if (panel === 'volume') showVolumeSlider.value = true
+  if (panel === 'volume') showVolumeSlider.value = true
   else if (panel === 'audiofx') showAudioFxPanel.value = true
   else if (panel === 'karaoke') showKaraokePanel.value = true
   else openAddToPlaylist()
@@ -402,7 +385,8 @@ function handleToggleRepeatMode() {
 function handleOpenQueue() {
   triggerControlFeedbackPulse('misc')
   closeToolbarPopovers('queue')
-  showQueue.value = true
+  showComments.value = false
+  showQueue.value = !showQueue.value
 }
 
 /** 唱片在转，取它的包围盒会比圆盘大一圈；取不转的外层 */
@@ -472,7 +456,7 @@ function handleEscapeLayered(event: KeyboardEvent) {
     event.preventDefault()
     return
   }
-  if (showQueue.value || showSleepMenu.value || showVolumeSlider.value || showAudioFxPanel.value || showKaraokePanel.value) {
+  if (showQueue.value || showVolumeSlider.value || showAudioFxPanel.value || showKaraokePanel.value) {
     closeToolbarPopovers()
     event.preventDefault()
   }
@@ -572,7 +556,7 @@ function goBackTo(view: MoreSheetView) {
 watch(showMoreSheet, (v) => { if (!v) setTimeout(() => { moreSheetView.value = 'main' }, 220) })
 
 const audioQuality = useAudioQuality()
-const { canSwitchCurrentAudioQuality, currentAudioQualityLabel } = audioQuality
+const { currentSource, canSwitchCurrentAudioQuality, currentAudioQualityLabel } = audioQuality
 watch(canSwitchCurrentAudioQuality, (canSwitch) => {
   if (!canSwitch && moreSheetView.value === 'quality') goBackToMain()
 })
@@ -911,6 +895,7 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
             :is-playing="player.isPlaying"
             :suspended="frameLoopSuspended"
             :active-color="sliderActiveColor"
+            :legacy-wave="settings.waveformLegacyWave"
             @seek="onSeek"
             @preview="onSliderPreview"
             @preview-end="onSliderPreviewEnd"
@@ -1029,7 +1014,7 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
           </button>
         </div>
 
-        <!-- 工具栏（对齐 Android 底部：Favorite -> Queue -> Sleep -> Volume -> Speed -> Add） -->
+        <!-- 工具栏（Favorite -> Queue -> Download -> Volume -> AudioFX -> Add -> Comments） -->
         <div
           v-if="settings.showToolbarDock"
           class="np-toolbar"
@@ -1052,77 +1037,26 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
               >favorite</span>
             </transition>
           </button>
-          <button class="tool-btn tool-btn--feedback" :title="t('player.queue')" :aria-label="t('player.queue')" @click="handleOpenQueue()">
+          <button
+            class="tool-btn tool-btn--feedback"
+            :class="{ active: showQueue }"
+            :title="t('player.queue')"
+            :aria-label="t('player.queue')"
+            @click="handleOpenQueue()"
+          >
             <span class="material-symbols-rounded">queue_music</span>
           </button>
-          <!-- 睡眠定时器 -->
-          <div class="sleep-wrap">
-            <button
-              class="tool-btn tool-btn--feedback"
-              :class="{ active: player.sleepTimerMode || showSleepMenu }"
-              :title="t('player.sleep_timer')"
-              :aria-label="t('player.sleep_timer')"
-              :aria-expanded="showSleepMenu"
-              @click="triggerControlFeedbackPulse(); toggleToolbarPanel('sleep')"
-            >
-              <span class="material-symbols-rounded">timer</span>
-              <span v-if="player.sleepRemainingSeconds > 0" class="sleep-badge">
-                {{ formatSleepRemaining(player.sleepRemainingSeconds) }}
-              </span>
-            </button>
-            <Transition name="np-popover">
-            <div
-              v-if="showSleepMenu"
-              class="sleep-popover np-floating-popover np-floating-popover--menu"
-              role="group"
-              :aria-label="t('player.sleep_timer')"
-            >
-              <div class="np-popover-header">
-                <span class="np-popover-title">{{ t('player.sleep_timer') }}</span>
-                <span v-if="player.sleepRemainingSeconds > 0" class="np-popover-meta">
-                  {{ formatSleepRemaining(player.sleepRemainingSeconds) }}
-                </span>
-              </div>
-              <div class="np-popover-group">
-                <button
-                  v-for="opt in sleepOptions.filter(option => option.value > 0)"
-                  :key="opt.value"
-                  type="button"
-                  class="sleep-option"
-                  @click="handleSleepOption(opt.value); showSleepMenu = false"
-                >
-                  {{ opt.label }}
-                </button>
-              </div>
-              <div class="np-popover-group">
-                <button
-                  v-for="opt in sleepOptions.filter(option => option.value < 0)"
-                  :key="opt.value"
-                  type="button"
-                  class="sleep-option"
-                  :class="{ active: player.sleepTimerMode === (opt.value === -1 ? 'end_of_track' : 'end_of_queue') }"
-                  :aria-current="player.sleepTimerMode === (opt.value === -1 ? 'end_of_track' : 'end_of_queue') || undefined"
-                  @click="handleSleepOption(opt.value); showSleepMenu = false"
-                >
-                  <span class="sleep-option-label">{{ opt.label }}</span>
-                  <span
-                    v-if="player.sleepTimerMode === (opt.value === -1 ? 'end_of_track' : 'end_of_queue')"
-                    class="material-symbols-rounded sleep-option-check"
-                    aria-hidden="true"
-                  >check</span>
-                </button>
-              </div>
-              <button
-                v-if="player.sleepTimerMode"
-                type="button"
-                class="sleep-option cancel"
-                @click="player.cancelSleepTimer(); showSleepMenu = false"
-              >
-                {{ t('player.sleep_off') }}
-              </button>
-            </div>
-            </Transition>
-          </div>
+          <!-- 下载当前歌曲（原睡眠定时器位置，复用「更多」面板的同一套下载逻辑） -->
+          <button
+            class="tool-btn tool-btn--feedback"
+            :class="{ active: isCurrentDownloading }"
+            :disabled="downloadActionDisabled || currentSource === 'local'"
+            :title="downloadActionLabel"
+            :aria-label="downloadActionLabel"
+            @click="triggerControlFeedbackPulse(); handleDownloadAction()"
+          >
+            <span class="material-symbols-rounded">{{ downloadActionIcon }}</span>
+          </button>
           <div
             ref="volumeWrapRef"
             class="volume-wrap"
@@ -1236,7 +1170,7 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
             :class="{ active: showComments }"
             :title="t('player.comments')"
             :aria-label="t('player.comments')"
-            @click="triggerControlFeedbackPulse(); closeToolbarPopovers(); showComments = true"
+            @click="triggerControlFeedbackPulse(); closeToolbarPopovers(); showComments = !showComments"
           >
             <span class="material-symbols-rounded">chat_bubble</span>
           </button>
@@ -1245,7 +1179,7 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
       </section>
 
       <!-- 右侧歌词 -->
-      <section class="np-right" :class="{ 'np-right--switching': isTrackSwitchAnimating, 'np-right--beat-active': isVisualBeatActive }">
+      <section id="np-comment-stage" class="np-right" :class="{ 'np-right--switching': isTrackSwitchAnimating, 'np-right--beat-active': isVisualBeatActive }">
         <LyricsView
           v-if="displayLyrics.length > 0"
           :lyrics="displayLyrics"
@@ -1266,18 +1200,15 @@ const { canViewAlbum, albumLinkLabel, openCurrentAlbum } = useTrackNavigation(sh
           <p>{{ t('player.no_lyrics') }}</p>
         </div>
         <LyricsAutoMatchPrompt @rematch="openTrackLyricMatch" />
+        <CommentsPanel v-model:open="showComments" :track="player.currentTrack" overlay />
+        <Transition name="queue-sheet">
+          <QueuePanel v-if="player.hasPlaybackSession && showQueue" overlay @close="showQueue = false" />
+        </Transition>
       </section>
     </div>
 
-    <!-- 播放队列面板（Teleport 到 body，避免被全屏页开合动画的 transform 包含块限制） -->
-    <Teleport to="body">
-      <Transition name="queue-sheet">
-        <QueuePanel v-if="player.hasPlaybackSession && showQueue" @close="showQueue = false" />
-      </Transition>
-    </Teleport>
     <AddToPlaylistDialog v-if="player.hasPlaybackSession" v-model:open="showAddToPlaylist" :track="addToPlaylistTrack" />
     <BiliVideoSkipDialog v-model:open="showBiliVideoSkip" :track="biliVideoSkipTrack" />
-    <CommentsPanel v-model:open="showComments" :track="player.currentTrack" />
     <ListenTogetherPanel v-if="player.hasPlaybackSession" v-model:open="showLtPanel" />
 
     <NowPlayingMoreSheet ref="moreSheetRef" />

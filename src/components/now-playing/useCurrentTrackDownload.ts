@@ -89,6 +89,7 @@ export function useCurrentTrackDownload(showMoreSheet: Ref<boolean>) {
     currentDownloadTask,
     currentDownloadedTrack,
     isCurrentDownloaded,
+    isCurrentDownloading,
     downloadTaskStatusText,
     downloadActionIcon,
     downloadActionLabel,

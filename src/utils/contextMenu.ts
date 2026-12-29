@@ -1,6 +1,8 @@
 export interface ContextMenuItemOptions {
   id?: string
   icon?: string
+  /** 可选圆形头像；未加载/为空时回退到 icon 的人形图标 */
+  avatarUrl?: string
   disabled?: boolean
   danger?: boolean
   shortcut?: string

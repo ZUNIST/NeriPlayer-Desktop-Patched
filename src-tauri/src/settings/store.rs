@@ -116,6 +116,8 @@ pub struct AppSettings {
     pub show_cover_badge: bool,
     pub show_now_playing_title: bool,
     pub show_toolbar_dock: bool,
+    /// 播放页进度条是否恢复旧版的左右波浪（默认 false = 纯呼吸）
+    pub waveform_legacy_wave: bool,
     pub show_quality_switch: bool,
     pub show_audio_codec: bool,
     pub show_audio_spec: bool,
@@ -452,6 +454,7 @@ impl Default for AppSettings {
             show_cover_badge: true,
             show_now_playing_title: true,
             show_toolbar_dock: true,
+            waveform_legacy_wave: false,
             show_quality_switch: false,
             show_audio_codec: true,
             show_audio_spec: true,

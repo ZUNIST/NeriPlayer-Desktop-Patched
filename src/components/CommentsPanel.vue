@@ -12,8 +12,14 @@ import type { ContextMenuActionItem } from '@/utils/contextMenu'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
 import ContextMenu from '@/components/ui/ContextMenu.vue'
 
-/// 评论（对齐 Android CommentSheet）：网易云歌曲评论与 B 站视频评论，YouTube / 本地没有评论入口
-const props = defineProps<{ open: boolean; track: TrackInfo | null }>()
+/// 评论（对齐 Android CommentSheet）：网易云歌曲/专辑评论与 B 站视频评论，YouTube / 本地没有评论入口
+const props = defineProps<{
+  open: boolean
+  track: TrackInfo | null
+  albumId?: number | null
+  /** 覆盖模式：贴在播放页歌词区上，不挤压布局、不铺全屏遮罩 */
+  overlay?: boolean
+}>()
 const emit = defineEmits<{ 'update:open': [open: boolean] }>()
 const { t, locale } = useI18n()
 const auth = useAuthStore()
@@ -80,7 +86,10 @@ const PAGE_SIZE = 20
 /** 各平台单条评论长度上限（对齐 Android commentLengthLimit） */
 const LENGTH_LIMIT: Record<CommentTarget['platform'], number> = { netease: 140, bilibili: 1000 }
 
-const target = computed(() => resolveCommentTarget(props.track))
+const target = computed<CommentTarget | null>(() => {
+  if (props.albumId) return { platform: 'netease', target: `album:${props.albumId}` }
+  return resolveCommentTarget(props.track)
+})
 const sorts = computed<CommentSort[]>(() => target.value?.platform === 'netease' ? ['hot', 'newest', 'recommended'] : ['hot', 'newest'])
 const sort = ref<CommentSort>('hot')
 /** 切换排序时新结果出来前保留旧列表（对齐 Android pendingSort），失败可继续浏览 */
@@ -590,9 +599,14 @@ function enterDelay(index: number): string {
 </script>
 
 <template>
-  <Teleport to="body">
+  <Teleport :to="overlay ? '#np-comment-stage' : 'body'" :disabled="overlay">
     <Transition name="comments-sheet">
-      <div v-if="open" class="comments-overlay" @click.self="emit('update:open', false)">
+      <div
+        v-if="open"
+        class="comments-overlay"
+        :class="{ 'comments-overlay--inline': overlay }"
+        @click.self="emit('update:open', false)"
+      >
         <aside class="comments-panel" role="dialog" :aria-label="t('player.comments')">
           <header class="comments-header">
             <div class="comments-heading">
@@ -1523,6 +1537,72 @@ function enterDelay(index: number): string {
   0% { transform: scale(0.6); }
   55% { transform: scale(1.25); }
   100% { transform: scale(1); }
+}
+
+/* 覆盖模式：靠右浮在歌词区上方，与播放队列同款深色玻璃 */
+.comments-overlay--inline {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  padding: 0;
+  background: transparent;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+
+  .comments-panel {
+    width: 60%;
+    max-width: none;
+    height: calc(100% - 12px);
+    margin-right: 2px;
+    padding-top: 0;
+    border-radius: 18px;
+    /* 与播放队列同一套底色：播放页同系深色玻璃，只做暗化 + 轻度磨砂 */
+    background: rgb(0 0 0 / 0.24);
+    backdrop-filter: blur(20px) saturate(150%);
+    border: 1px solid rgb(255 255 255 / 0.12);
+    box-shadow: none;
+    overflow: hidden;
+    /* 深色底上显式给亮色，避免浅色主题继承全局黑字 */
+    color: #ffffff;
+
+    --md-on-surface: #ffffff;
+    --md-on-surface-variant: rgb(255 255 255 / 0.72);
+    --md-surface: rgb(255 255 255 / 0.08);
+    --md-surface-container: rgb(255 255 255 / 0.06);
+    --md-surface-container-high: rgb(255 255 255 / 0.11);
+    --md-surface-container-highest: rgb(255 255 255 / 0.16);
+    --md-outline-variant: rgb(255 255 255 / 0.14);
+    --hairline: rgb(255 255 255 / 0.14);
+    --md-secondary-container: rgb(255 255 255 / 0.16);
+    --md-on-secondary-container: #ffffff;
+    --md-primary-container: rgb(255 255 255 / 0.18);
+    --md-on-primary-container: #ffffff;
+
+    .comments-composer {
+      background: transparent;
+      border-top: 1px solid rgb(255 255 255 / 0.12);
+    }
+
+    .comment {
+      border: 1px solid rgb(255 255 255 / 0.14);
+    }
+
+    .comments-pill-btn,
+    .comment-chip-btn,
+    .comment-text-btn { color: rgb(255 255 255 / 0.86); }
+  }
+}
+
+/* 覆盖模式进场：从下往上浮 24px + 淡入淡出 */
+.comments-overlay.comments-overlay--inline.comments-sheet-enter-from,
+.comments-overlay.comments-overlay--inline.comments-sheet-leave-to {
+  .comments-panel { transform: translateY(24px); opacity: 0; }
+}
+
+.comments-overlay.comments-overlay--inline.comments-sheet-enter-active .comments-panel,
+.comments-overlay.comments-overlay--inline.comments-sheet-leave-active .comments-panel {
+  transition: transform 260ms var(--ease-emphasized-decel), opacity 200ms ease;
 }
 
 @media (prefers-reduced-motion: reduce) {

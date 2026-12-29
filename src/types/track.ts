@@ -14,6 +14,10 @@ export interface TrackInfo {
   fileModifiedMs?: number
   syncPayload?: Record<string, unknown>
   playlistKey?: string
+  /** 行内跳转用的网易云歌手 / 专辑 id（仅详情页在内存里填充） */
+  artistId?: number
+  albumId?: number
+  artists?: Array<{ id: number; name: string }>
   /** 只有模组音源的歌才有，见 stores/mods/songs.ts */
   modInfo?: ModSongInfo
 }

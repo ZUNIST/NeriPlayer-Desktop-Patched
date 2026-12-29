@@ -524,11 +524,11 @@ impl NeteaseClient {
         self.search_with_fallback(&params).await
     }
 
-    /// 歌曲评论（对齐 Android getSongCommentsCancellable）：
+    /// 通用资源评论：thread_id 例如 `R_SO_4_{song_id}` 或 `R_AL_3_{album_id}`
     /// sort 2 热门（游标 normalHot#偏移）/ 3 最新（必须沿用上一页游标）/ 99 推荐（游标为偏移）
-    pub async fn get_song_comments(
+    pub async fn get_resource_comments(
         &self,
-        song_id: u64,
+        thread_id: &str,
         page: u32,
         page_size: u32,
         sort_type: u32,
@@ -554,7 +554,7 @@ impl NeteaseClient {
         self.api_post(
             &format!("{}/api/v2/resource/comments", BASE_URL),
             &[
-                ("threadId", format!("R_SO_4_{song_id}")),
+                ("threadId", thread_id.to_string()),
                 ("pageNo", page.to_string()),
                 ("pageSize", page_size.to_string()),
                 ("sortType", sort_type.to_string()),
@@ -565,16 +565,35 @@ impl NeteaseClient {
         .await
     }
 
-    /// 楼层回复（对齐 Android getSongCommentReplies），time 为上一页游标，首页 -1
-    pub async fn get_song_comment_replies(
+    /// 歌曲评论（对齐 Android getSongCommentsCancellable）
+    pub async fn get_song_comments(
         &self,
         song_id: u64,
+        page: u32,
+        page_size: u32,
+        sort_type: u32,
+        cursor: Option<&str>,
+    ) -> AppResult<Value> {
+        self.get_resource_comments(
+            &format!("R_SO_4_{song_id}"),
+            page,
+            page_size,
+            sort_type,
+            cursor,
+        )
+        .await
+    }
+
+    /// 通用楼层回复，time 为上一页游标，首页 -1
+    pub async fn get_resource_comment_replies(
+        &self,
+        thread_id: &str,
         parent_comment_id: u64,
         limit: u32,
         cursor: Option<&str>,
     ) -> AppResult<Value> {
         let params = json!({
-            "threadId": format!("R_SO_4_{song_id}"),
+            "threadId": thread_id,
             "parentCommentId": parent_comment_id.to_string(),
             "limit": limit.clamp(1, 100).to_string(),
             "time": cursor.filter(|value| !value.is_empty()).unwrap_or("-1"),
@@ -582,6 +601,23 @@ impl NeteaseClient {
         self.weapi_post(
             &format!("{}/weapi/resource/comment/floor/get", BASE_URL),
             &params,
+        )
+        .await
+    }
+
+    /// 楼层回复（对齐 Android getSongCommentReplies）
+    pub async fn get_song_comment_replies(
+        &self,
+        song_id: u64,
+        parent_comment_id: u64,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> AppResult<Value> {
+        self.get_resource_comment_replies(
+            &format!("R_SO_4_{song_id}"),
+            parent_comment_id,
+            limit,
+            cursor,
         )
         .await
     }
@@ -711,12 +747,11 @@ impl NeteaseClient {
         }
     }
 
-    /// 发表评论 / 回复（对齐 Android sendSongComment）：没有幂等键，只发一次，结果不确定时交给用户核对；
-    /// 只以取令牌前核对过的 `account` 身份发出
-    pub async fn send_song_comment(
+    /// 通用发表评论 / 回复
+    pub async fn send_resource_comment(
         &self,
         account: &str,
-        song_id: u64,
+        thread_id: &str,
         content: &str,
         reply_to: Option<u64>,
         check_token: &str,
@@ -727,7 +762,7 @@ impl NeteaseClient {
         };
         self.weapi_write_as(account, &format!("{BASE_URL}/{path}"), |csrf| {
             let mut params = json!({
-                "threadId": format!("R_SO_4_{song_id}"),
+                "threadId": thread_id,
                 "content": content,
                 "checkToken": check_token,
                 "csrf_token": csrf,
@@ -740,11 +775,31 @@ impl NeteaseClient {
         .await
     }
 
-    /// 评论点赞 / 取消点赞（对齐 Android setSongCommentLiked）
-    pub async fn set_song_comment_liked(
+    /// 发表评论 / 回复（对齐 Android sendSongComment）：没有幂等键，只发一次，结果不确定时交给用户核对；
+    /// 只以取令牌前核对过的 `account` 身份发出
+    pub async fn send_song_comment(
         &self,
         account: &str,
         song_id: u64,
+        content: &str,
+        reply_to: Option<u64>,
+        check_token: &str,
+    ) -> AppResult<Value> {
+        self.send_resource_comment(
+            account,
+            &format!("R_SO_4_{song_id}"),
+            content,
+            reply_to,
+            check_token,
+        )
+        .await
+    }
+
+    /// 通用评论点赞 / 取消点赞
+    pub async fn set_resource_comment_liked(
+        &self,
+        account: &str,
+        thread_id: &str,
         comment_id: u64,
         liked: bool,
         check_token: &str,
@@ -755,13 +810,32 @@ impl NeteaseClient {
             &format!("{BASE_URL}/weapi/v1/comment/{action}"),
             |csrf| {
                 json!({
-                    "threadId": format!("R_SO_4_{song_id}"),
+                    "threadId": thread_id,
                     "commentId": comment_id.to_string(),
                     "like": liked,
                     "checkToken": check_token,
                     "csrf_token": csrf,
                 })
             },
+        )
+        .await
+    }
+
+    /// 评论点赞 / 取消点赞（对齐 Android setSongCommentLiked）
+    pub async fn set_song_comment_liked(
+        &self,
+        account: &str,
+        song_id: u64,
+        comment_id: u64,
+        liked: bool,
+        check_token: &str,
+    ) -> AppResult<Value> {
+        self.set_resource_comment_liked(
+            account,
+            &format!("R_SO_4_{song_id}"),
+            comment_id,
+            liked,
+            check_token,
         )
         .await
     }
@@ -1098,6 +1172,20 @@ impl NeteaseClient {
             })
             .await?;
         parse_json_response(resp, "netease artist albums").await
+    }
+
+    /// 歌手热门 50 首（/api/v1/artist/top/song 返回真实热度顺序，补全 /artist/songs?order=hot 失效的问题）
+    pub async fn get_artist_top_songs(&self, artist_id: u64) -> AppResult<Value> {
+        let resp = self
+            .send_with_fallback(|client| {
+                client
+                    .post(format!("{}/api/v1/artist/top/song", BASE_URL))
+                    .header("User-Agent", USER_AGENT)
+                    .header("Referer", "https://music.163.com")
+                    .form(&[("id", artist_id.to_string())])
+            })
+            .await?;
+        parse_json_response(resp, "netease artist top songs").await
     }
 
     /// 歌手全部歌曲 (对齐 Android getArtistSongs: /api/v1/artist/songs)

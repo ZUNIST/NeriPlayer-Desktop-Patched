@@ -1,4 +1,4 @@
-import { computed, ref, type Ref } from 'vue'
+import { computed, ref, watch, type Ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { usePlayerStore } from '@/stores/player'
@@ -12,6 +12,8 @@ import {
 } from '@/utils/contextMenu'
 import { writeClipboardText } from '@/utils/clipboard'
 import { getTrackCoverUrl } from '@/utils/trackCover'
+import { resolveNeteaseCover } from '@/utils/neteaseCover'
+import { asRecord, dig } from '@/utils/json'
 import { readImageBytes, safeFileName, saveImageWithDialog } from '@/utils/imageTransfer'
 import { createLogger } from '@/utils/logger'
 import { neteaseSongArtists } from '@/modules/library/artistNavigation'
@@ -63,6 +65,7 @@ export function useNowPlayingContextMenu({ ipc, emit, coverUrl, shareSong, openA
         const creators = await ipc.resolveYoutubeCreators(track.artist)
         links = creators.map(creator => ({
           id: creator.id, name: creator.name,
+          ...(creator.cover_url ? { avatarUrl: creator.cover_url } : {}),
           route: { name: 'youtube-artist', params: { browseId: creator.id }, query: { name: creator.name, cover: creator.cover_url || '' } },
         }))
         if (!links.length) {
@@ -87,6 +90,7 @@ export function useNowPlayingContextMenu({ ipc, emit, coverUrl, shareSong, openA
         }
         links = [{
           id: uploader.id, name: uploader.name,
+          ...(uploader.cover_url ? { avatarUrl: uploader.cover_url } : {}),
           route: { name: 'bili-artist', params: { mid: uploader.id }, query: { name: uploader.name, cover: uploader.cover_url || '' } },
         }]
       } else if (source === 'netease') {
@@ -121,9 +125,60 @@ export function useNowPlayingContextMenu({ ipc, emit, coverUrl, shareSong, openA
     }
   }
 
+  /** 歌手头像的内存缓存：同一首歌反复开菜单不反复打接口 */
+  const artistAvatarCache = new Map<string, string>()
+
+  function applyArtistAvatar(id: string, url: string, trackId: string, targetKey: string) {
+    if (artistLinkTrackId.value !== trackId) return
+    if (artistNavigationTargetKey(player.currentTrack) !== targetKey) return
+    const link = artistLinks.value.find(item => item.id === id)
+    if (link && !link.avatarUrl) link.avatarUrl = url
+  }
+
+  async function loadNeteaseArtistAvatars(links: ArtistLink[], trackId: string, targetKey: string) {
+    const fetchDetail = ipc.getNeteaseArtistDetail
+    if (!fetchDetail) return
+    await Promise.all(links.map(async (link) => {
+      if (link.avatarUrl) return
+      const cached = artistAvatarCache.get(link.id)
+      if (cached) {
+        applyArtistAvatar(link.id, cached, trackId, targetKey)
+        return
+      }
+      const artistId = Number(link.id)
+      if (!Number.isSafeInteger(artistId) || artistId <= 0) return
+      try {
+        const detail = await fetchDetail(artistId)
+        const artist = asRecord(dig(detail, 'data', 'artist') || dig(detail, 'artist')) ?? {}
+        const url = resolveNeteaseCover(artist.img1v1Url, artist.picUrl, artist.avatar)
+        if (!url) return
+        artistAvatarCache.set(link.id, url)
+        applyArtistAvatar(link.id, url, trackId, targetKey)
+      } catch (error) {
+        log.warn('load artist avatar failed:', link.id, error)
+      }
+    }))
+  }
+
+  // 在 openArtistPage 之外异步补齐网易云歌手头像，既不阻塞菜单弹出，也兼容 AST 单函数回归测试
+  watch(
+    () => [contextMenu.value.show, contextMenu.value.type, artistLinkTrackId.value] as const,
+    ([show, type, trackId]) => {
+      if (!show || type !== 'artist-page' || !trackId) return
+      const track = player.currentTrack
+      if (!track || track.id !== trackId || getPlaybackSourceKind(track) !== 'netease') return
+      void loadNeteaseArtistAvatars(artistLinks.value, trackId, artistNavigationTargetKey(track))
+    },
+  )
+
   const contextMenuItems = computed<ContextMenuItem[]>(() => {
     if (contextMenu.value.type === 'artist-page') {
-      return artistLinks.value.map(artist => ({ id: artist.id, label: artist.name, icon: 'person' }))
+      return artistLinks.value.map(artist => ({
+        id: artist.id,
+        label: artist.name,
+        icon: 'person',
+        avatarUrl: artist.avatarUrl,
+      }))
     }
     const track = player.currentTrack
     if (contextMenu.value.type === 'title') {

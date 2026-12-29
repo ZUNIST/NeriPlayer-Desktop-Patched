@@ -768,7 +768,28 @@ pub async fn get_netease_artist_songs(
     let client = state.netease();
     let page_size: u32 = 100;
     let mut all_songs: Vec<Value> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
     let mut offset: u32 = 0;
+
+    // 优先拉取真实热度的 Top 50 置顶，再接全量分页去重（/artist/songs?order=hot 排序已失效）
+    match client.get_artist_top_songs(artist_id).await {
+        Ok(top) => {
+            if let Some(songs) = top["songs"].as_array() {
+                for song in songs {
+                    if let Some(id) = song["id"].as_u64() {
+                        if seen_ids.insert(id) {
+                            all_songs.push(song.clone());
+                        }
+                    } else {
+                        all_songs.push(song.clone());
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            log::warn!(target: "recommend", "get_artist_top_songs failed: {}", e);
+        }
+    }
 
     for page_index in 0..NETEASE_ARTIST_MAX_PAGES {
         let page = match client
@@ -785,7 +806,15 @@ pub async fn get_netease_artist_songs(
         };
         let songs = page["songs"].as_array().cloned().unwrap_or_default();
         let count = songs.len();
-        all_songs.extend(songs);
+        for song in songs {
+            if let Some(id) = song["id"].as_u64() {
+                if seen_ids.insert(id) {
+                    all_songs.push(song);
+                }
+            } else {
+                all_songs.push(song);
+            }
+        }
         let more = page["more"].as_bool().unwrap_or(false);
         if !more || count == 0 {
             break;

@@ -6,8 +6,11 @@ import { invoke } from '@tauri-apps/api/core'
 import { normalizeTrack, usePlayerStore, type TrackInfo } from '@/stores/player'
 import { useBiliVideoPartsStore } from '@/stores/biliVideoParts'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
+import ContextMenu from '@/components/ui/ContextMenu.vue'
 import ModContextMenu from '@/components/mods/app/ModContextMenu.vue'
 import LocateTrackFab from '@/components/LocateTrackFab.vue'
+import { neteaseSongArtists } from '@/modules/library/artistNavigation'
+import { resolveNeteaseCover } from '@/utils/neteaseCover'
 import { useLocateCurrentTrack } from '@/composables/useLocateCurrentTrack'
 import { useIncrementalList } from '@/composables/useIncrementalList'
 import { useTrackDownloadMenu } from '@/composables/useTrackDownloadMenu'
@@ -17,7 +20,7 @@ import {
   type ContextMenuActionItem,
   type ContextMenuItem,
 } from '@/utils/contextMenu'
-import { asArray, dig } from '@/utils/json'
+import { asArray, asRecord, dig } from '@/utils/json'
 import { createLogger } from '@/utils/logger'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
 
@@ -109,6 +112,88 @@ function closeTrackMenu() {
 }
 
 const { downloadMenuItem, downloadFromMenu } = useTrackDownloadMenu(() => trackMenu.value.track, closeTrackMenu)
+
+function neteaseSongIdOf(track: TrackInfo): number | null {
+  const match = /^netease:(\d+)$/.exec(track.id)
+  return match ? Number(match[1]) : null
+}
+
+function isNeteaseTrack(track: TrackInfo): boolean {
+  return neteaseSongIdOf(track) !== null
+}
+
+const artistMenu = ref<{ show: boolean; x: number; y: number; items: ContextMenuItem[] }>({
+  show: false, x: 0, y: 0, items: [],
+})
+const artistAvatarCache = new Map<string, string>()
+
+async function loadMenuArtistAvatars(artists: Array<{ id: number; name: string }>) {
+  await Promise.all(artists.map(async (artist) => {
+    const key = String(artist.id)
+    const cached = artistAvatarCache.get(key)
+    if (cached) {
+      artistMenu.value.items = artistMenu.value.items.map(item =>
+        !('separator' in item) && item.id === key ? { ...item, avatarUrl: cached } : item)
+      return
+    }
+    try {
+      const detail = await invoke<unknown>('get_netease_artist_detail', { artistId: artist.id })
+      const raw = asRecord(dig(detail, 'data', 'artist') || dig(detail, 'artist')) ?? {}
+      const url = resolveNeteaseCover(raw.img1v1Url, raw.picUrl, raw.avatar)
+      if (!url) return
+      artistAvatarCache.set(key, url)
+      artistMenu.value.items = artistMenu.value.items.map(item =>
+        !('separator' in item) && item.id === key ? { ...item, avatarUrl: url } : item)
+    } catch { /* 头像失败保持人形图标 */ }
+  }))
+}
+
+async function openTrackArtistMenu(event: MouseEvent, track: TrackInfo) {
+  const songId = neteaseSongIdOf(track)
+  if (!songId) return
+  try {
+    const detail = await invoke<any>('get_netease_song_detail', { songId })
+    const artists = neteaseSongArtists(detail, songId)
+    if (artists.length === 0) return
+    if (artists.length === 1) {
+      router.push({ name: 'netease-artist', params: { id: artists[0].id } })
+      return
+    }
+    artistMenu.value = {
+      show: true,
+      x: event.clientX,
+      y: event.clientY,
+      items: artists.map(artist =>
+        createContextMenuItem(artist.name, { id: String(artist.id), icon: 'person', avatarUrl: artistAvatarCache.get(String(artist.id)) })),
+    }
+    void loadMenuArtistAvatars(artists)
+  } catch (e) {
+    log.error('open track artist failed:', e)
+  }
+}
+
+function handleArtistMenuClick(item: ContextMenuActionItem) {
+  artistMenu.value.show = false
+  const id = Number(item.id)
+  if (Number.isSafeInteger(id) && id > 0) {
+    router.push({ name: 'netease-artist', params: { id } })
+  }
+}
+
+async function openTrackAlbum(track: TrackInfo) {
+  const songId = neteaseSongIdOf(track)
+  if (!songId) return
+  try {
+    const detail = await invoke<any>('get_netease_song_detail', { songId })
+    const song = (detail?.songs || []).find((item: any) => Number(item?.id) === songId)
+    const albumId = Number(song?.al?.id)
+    if (Number.isSafeInteger(albumId) && albumId > 0) {
+      router.push({ name: 'netease-album', params: { id: albumId } })
+    }
+  } catch (e) {
+    log.error('open track album failed:', e)
+  }
+}
 
 const trackMenuItems = computed<ContextMenuItem[]>(() => [
   createContextMenuItem(t('player.play_next'), { id: 'play-next', icon: 'queue_play_next' }),
@@ -225,7 +310,21 @@ onMounted(load)
           </div>
           <div class="track-info">
             <div class="track-title">{{ track.title }}</div>
-            <div class="track-meta">{{ track.artist }}</div>
+            <div class="track-meta">
+              <span
+                class="meta-link"
+                :class="{ 'meta-link--static': !isNeteaseTrack(track) }"
+                @click.stop="openTrackArtistMenu($event, track)"
+              >{{ track.artist }}</span>
+              <template v-if="track.album">
+                <span class="meta-sep"> · </span>
+                <span
+                  class="meta-link"
+                  :class="{ 'meta-link--static': !isNeteaseTrack(track) }"
+                  @click.stop="openTrackAlbum(track)"
+                >{{ track.album }}</span>
+              </template>
+            </div>
           </div>
           <div class="track-duration">{{ formatDuration(track.durationMs) }}</div>
         </div>
@@ -246,6 +345,15 @@ onMounted(load)
       :track="trackMenu.track"
       @update:open="(value: boolean) => { if (!value) closeTrackMenu() }"
       @click="handleTrackMenuClick"
+    />
+
+    <ContextMenu
+      :open="artistMenu.show"
+      :x="artistMenu.x"
+      :y="artistMenu.y"
+      :items="artistMenu.items"
+      @update:open="artistMenu.show = $event"
+      @click="handleArtistMenuClick"
     />
   </div>
 </template>
@@ -326,5 +434,24 @@ onMounted(load)
 
 @keyframes fav-spin {
   to { transform: rotate(360deg); }
+}
+
+.meta-link {
+  cursor: pointer;
+  transition: color var(--duration-short);
+
+  &:hover {
+    color: var(--md-primary);
+    text-decoration: underline;
+  }
+
+  &.meta-link--static {
+    cursor: inherit;
+    pointer-events: none;
+  }
+}
+
+.meta-sep {
+  white-space: pre;
 }
 </style>

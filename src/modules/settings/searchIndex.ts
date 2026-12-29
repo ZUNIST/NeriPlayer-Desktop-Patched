@@ -48,6 +48,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   { section: 'now_playing', title: 'settings.cover_badge', desc: 'settings.cover_badge_desc' },
   { section: 'now_playing', title: 'settings.np_title', desc: 'settings.np_title_desc' },
   { section: 'now_playing', title: 'settings.np_toolbar', desc: 'settings.np_toolbar_desc' },
+  { section: 'now_playing', title: 'settings.waveform_legacy_wave', desc: 'settings.waveform_legacy_wave_desc', keywords: ['进度条', '波浪', '呼吸', '波形', 'waveform', 'breathing', 'progress'] },
   { section: 'now_playing', title: 'settings.quality_switch', desc: 'settings.quality_switch_desc' },
   { section: 'appearance', title: 'settings.background_image', keywords: ['壁纸', '桌布', 'wallpaper'] },
   { section: 'appearance', title: 'settings.bg_blur' },

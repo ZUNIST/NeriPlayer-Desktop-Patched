@@ -277,6 +277,11 @@ function go(item: NavItem) {
   border-right: 1px solid var(--hairline);
 }
 
+/* 底栏通栏铺满时收起侧栏底部高度，避免遮住设置按钮 */
+.side-nav.has-mini-player {
+  height: calc(100% - var(--mini-player-height, 76px));
+}
+
 .nav-scroll {
   position: relative;
   flex: 1;

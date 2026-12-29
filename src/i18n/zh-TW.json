@@ -1620,6 +1620,8 @@
     "np_title_desc": "在播放頁頂部顯示「正在播放」",
     "np_toolbar": "播放頁工具列",
     "np_toolbar_desc": "在播放頁底部顯示工具列",
+    "waveform_legacy_wave": "波浪動畫（舊版）",
+    "waveform_legacy_wave_desc": "開啟後進度條左右波動；關閉時保持平直，只做緩慢呼吸",
     "quality_switch": "顯示平台音質標籤",
     "quality_switch_desc": "在進度條下方顯示音質標籤；隱藏後仍可在「更多」裡切換",
     "audio_bitrate": "顯示碼率",

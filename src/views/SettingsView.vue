@@ -85,7 +85,7 @@ const player = usePlayerStore()
 const lt = useListenTogetherStore()
 const {
   coverStyle, appIcon, appFontFamily, uiScale,
-  defaultScreen, closeToTray, lightweightMode, autostartToTray, showCoverBadge, showNowPlayingTitle, showToolbarDock, showQualitySwitch,
+  defaultScreen, closeToTray, lightweightMode, autostartToTray, showCoverBadge, showNowPlayingTitle, showToolbarDock, waveformLegacyWave, showQualitySwitch,
   normalizeVolume, multichannelDrc, volumeBalance, audioOutputDevice, audioExclusiveMode,
   fadeIn, fadeInDuration, fadeOutDuration,
   crossfadeNext, crossfadeInDuration, crossfadeOutDuration,
@@ -552,6 +552,14 @@ for (const dialog of [
                 <div class="setting-desc">{{ t('settings.np_toolbar_desc') }}</div>
               </div>
               <label class="m3-switch"><input type="checkbox" v-model="showToolbarDock" /><span class="track"><span class="thumb"><span v-if="showToolbarDock" class="material-symbols-rounded" style="font-size: 14px">check</span></span></span></label>
+            </div>
+            <div class="setting-card">
+              <div class="setting-icon-wrap"><span class="material-symbols-rounded">graphic_eq</span></div>
+              <div class="setting-info">
+                <div class="setting-title">{{ t('settings.waveform_legacy_wave') }}</div>
+                <div class="setting-desc">{{ t('settings.waveform_legacy_wave_desc') }}</div>
+              </div>
+              <label class="m3-switch"><input type="checkbox" v-model="waveformLegacyWave" /><span class="track"><span class="thumb"><span v-if="waveformLegacyWave" class="material-symbols-rounded" style="font-size: 14px">check</span></span></span></label>
             </div>
             <div class="setting-card">
               <div class="setting-icon-wrap"><span class="material-symbols-rounded">high_quality</span></div>

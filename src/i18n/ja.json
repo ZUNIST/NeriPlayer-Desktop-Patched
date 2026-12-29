@@ -1620,6 +1620,8 @@
     "np_title_desc": "上部に「再生中」を表示",
     "np_toolbar": "再生画面ツールバー",
     "np_toolbar_desc": "下部にツールバーを表示",
+    "waveform_legacy_wave": "波アニメーション（旧版）",
+    "waveform_legacy_wave_desc": "オンにすると進行バーが左右に波打ちます。オフでは直線のままゆっくり呼吸します",
     "quality_switch": "サービスの音質ラベルを表示",
     "quality_switch_desc": "プログレスバーの下に音質タグを表示。非表示でも「その他」から切り替え可能",
     "audio_bitrate": "ビットレートを表示",

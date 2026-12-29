@@ -424,7 +424,7 @@ function onSidebarShift(nav: HTMLElement, from: number, instant: boolean) {
   const content = contentRef.value
   if (!content) return
   animateSidebarShift(
-    { from, to: content.offsetLeft, nav, content, miniPlayer: miniPlayerRef.value?.$el as HTMLElement | undefined },
+    { from, to: content.offsetLeft, nav, content },
     instant || nvidiaCompat.value || window.matchMedia('(prefers-reduced-motion: reduce)').matches,
   )
 }
@@ -742,7 +742,7 @@ onUnmounted(() => {
       :opacity="settingsStore.backgroundImageAlpha"
       :dim="settingsStore.backgroundImageDim"
     />
-    <SideNav class="app-side-nav" :class="{ covered: isPageCovered }" :inert="isPageCovered || undefined" @shift="onSidebarShift" />
+    <SideNav class="app-side-nav" :class="{ covered: isPageCovered, 'has-mini-player': hasMiniPlayer }" :inert="isPageCovered || undefined" @shift="onSidebarShift" />
     <main
       ref="contentRef"
       class="content"

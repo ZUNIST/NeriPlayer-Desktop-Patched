@@ -1620,6 +1620,8 @@
     "np_title_desc": "Show \"Now Playing\" at the top",
     "np_toolbar": "Now Playing Toolbar",
     "np_toolbar_desc": "Show toolbar at bottom of player",
+    "waveform_legacy_wave": "Legacy wave animation",
+    "waveform_legacy_wave_desc": "Wave the progress line left and right; off keeps it straight and only breathes",
     "quality_switch": "Show platform quality label",
     "quality_switch_desc": "Shows the quality tag under the progress bar. You can still switch quality from More",
     "audio_bitrate": "Show bitrate",

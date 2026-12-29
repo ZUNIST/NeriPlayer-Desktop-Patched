@@ -10,6 +10,8 @@ import { useDelayedFlag } from '@/composables/useDelayedFlag'
 import { useI18n } from 'vue-i18n'
 import { invoke } from '@tauri-apps/api/core'
 import AddToPlaylistDialog from '@/components/AddToPlaylistDialog.vue'
+import CommentsPanel from '@/components/CommentsPanel.vue'
+import ContextMenu from '@/components/ui/ContextMenu.vue'
 import TrackListHeader from '@/components/library/TrackListHeader.vue'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
 import ModContextMenu from '@/components/mods/app/ModContextMenu.vue'
@@ -63,6 +65,9 @@ const trackCount = ref(0)
 const playCount = ref(0)
 const description = ref('')
 const creator = ref('')
+/// 专辑艺人 id：只有专辑详情才有，用于「点歌手名跳转歌手页」
+const creatorId = ref<number | null>(null)
+const showComments = ref(false)
 const searchQuery = ref('')
 
 const tracks: Ref<TrackInfo[]> = props.isCloud ? cloud.tracks : ref<TrackInfo[]>([])
@@ -95,6 +100,7 @@ interface NeteaseDetailCache {
   playCount: number
   description: string
   creator: string
+  creatorId?: number | null
   tracks: TrackInfo[]
 }
 
@@ -105,6 +111,7 @@ function applyDetailCache(cache: NeteaseDetailCache) {
   playCount.value = cache.playCount
   description.value = cache.description
   creator.value = cache.creator
+  creatorId.value = cache.creatorId ?? null
   tracks.value = cache.tracks
 }
 
@@ -116,6 +123,7 @@ function saveDetailCache(cacheKey: string) {
     playCount: playCount.value,
     description: description.value,
     creator: creator.value,
+    creatorId: creatorId.value,
     tracks: tracks.value,
   })
 }
@@ -239,6 +247,7 @@ async function loadDetail() {
       coverUrl.value = albumCover
       description.value = String(album.description || '')
       creator.value = String(dig(album, 'artist', 'name') || '')
+      creatorId.value = Number(dig(album, 'artist', 'id')) || null
 
       tracks.value = asArray(dig(data, 'songs')).map(s => ({
         id: `netease:${String(dig(s, 'id'))}`,
@@ -249,6 +258,11 @@ async function loadDetail() {
         // 专辑曲目 al.picUrl 常为空，回退到专辑封面
         coverUrl: resolveNeteaseCover(dig(s, 'al', 'picUrl'), dig(s, 'al', 'pic'), albumCover) || albumCover,
         audioUrl: '',
+        artistId: Number(dig(s, 'ar', 0, 'id')) || Number(dig(album, 'artist', 'id')) || undefined,
+        albumId: Number(dig(s, 'al', 'id')) || id || undefined,
+        artists: asArray(dig(s, 'ar'))
+          .map(a => ({ id: Number(dig(a, 'id')) || 0, name: String(dig(a, 'name') || '') }))
+          .filter(a => a.id > 0 && a.name),
       }))
       trackCount.value = tracks.value.length
     } else {
@@ -262,6 +276,8 @@ async function loadDetail() {
       playCount.value = Number(pl.playCount) || 0
       description.value = String(pl.description || '')
       creator.value = String(dig(pl, 'creator', 'nickname') || '')
+      // 歌单作者是用户不是歌手，没有歌手页可跳
+      creatorId.value = null
 
       tracks.value = asArray(pl.tracks).map(s => ({
         id: `netease:${String(dig(s, 'id'))}`,
@@ -271,6 +287,11 @@ async function loadDetail() {
         durationMs: Number(dig(s, 'dt')) || 0,
         coverUrl: resolveNeteaseCover(dig(s, 'al', 'picUrl'), dig(s, 'al', 'pic')),
         audioUrl: '',
+        artistId: Number(dig(s, 'ar', 0, 'id')) || undefined,
+        albumId: Number(dig(s, 'al', 'id')) || undefined,
+        artists: asArray(dig(s, 'ar'))
+          .map(a => ({ id: Number(dig(a, 'id')) || 0, name: String(dig(a, 'name') || '') }))
+          .filter(a => a.id > 0 && a.name),
       }))
     }
     // 缓存不记完整性：残缺结果写进去，下次预览会被当成完整列表拿去收藏。
@@ -295,6 +316,73 @@ function recordOpen(id: number) {
     coverUrl: coverUrl.value,
     trackCount: trackCount.value || tracks.value.length,
   })
+}
+
+/// 专辑评论用的资源 id（歌单没有评论入口，故仅在专辑页给出）
+const albumId = computed(() => (props.isAlbum ? Number(route.params.id) || null : null))
+
+/// 多歌手选择菜单（点曲目行歌手名时弹出）
+const artistMenu = ref<{ show: boolean; x: number; y: number; items: ContextMenuItem[] }>({
+  show: false, x: 0, y: 0, items: [],
+})
+const artistAvatarCache = new Map<string, string>()
+
+function openCreator() {
+  if (!creatorId.value) return
+  router.push({ name: 'netease-artist', params: { id: creatorId.value } })
+}
+
+async function loadMenuArtistAvatars(artists: Array<{ id: number; name: string }>) {
+  await Promise.all(artists.map(async (artist) => {
+    const key = String(artist.id)
+    const cached = artistAvatarCache.get(key)
+    if (cached) {
+      artistMenu.value.items = artistMenu.value.items.map(item =>
+        !('separator' in item) && item.id === key ? { ...item, avatarUrl: cached } : item)
+      return
+    }
+    try {
+      const detail = await invoke<unknown>('get_netease_artist_detail', { artistId: artist.id })
+      const raw = asRecord(dig(detail, 'data', 'artist') || dig(detail, 'artist')) ?? {}
+      const url = resolveNeteaseCover(raw.img1v1Url, raw.picUrl, raw.avatar)
+      if (!url) return
+      artistAvatarCache.set(key, url)
+      artistMenu.value.items = artistMenu.value.items.map(item =>
+        !('separator' in item) && item.id === key ? { ...item, avatarUrl: url } : item)
+    } catch { /* 头像失败保持人形图标 */ }
+  }))
+}
+
+function openTrackArtistMenu(event: MouseEvent, track: TrackInfo) {
+  const artists = (track.artists || []).filter(a => a.id > 0)
+  if (artists.length === 0) {
+    if (track.artistId) router.push({ name: 'netease-artist', params: { id: track.artistId } })
+    return
+  }
+  if (artists.length === 1) {
+    router.push({ name: 'netease-artist', params: { id: artists[0].id } })
+    return
+  }
+  artistMenu.value = {
+    show: true,
+    x: event.clientX,
+    y: event.clientY,
+    items: artists.map(artist =>
+      createContextMenuItem(artist.name, { id: String(artist.id), icon: 'person', avatarUrl: artistAvatarCache.get(String(artist.id)) })),
+  }
+  void loadMenuArtistAvatars(artists)
+}
+
+function handleArtistMenuClick(item: ContextMenuActionItem) {
+  artistMenu.value.show = false
+  const id = Number(item.id)
+  if (Number.isSafeInteger(id) && id > 0) {
+    router.push({ name: 'netease-artist', params: { id } })
+  }
+}
+
+function openAlbumPage(id: number) {
+  router.push({ name: 'netease-album', params: { id } })
 }
 
 function playAll() {
@@ -533,7 +621,18 @@ onMounted(() => {
         </div>
         <div class="hero-info">
           <h1 class="hero-title">{{ playlistName }}</h1>
-          <p v-if="creator" class="hero-creator">{{ creator }}</p>
+          <p v-if="creator" class="hero-creator">
+            <span
+              v-if="creatorId"
+              class="creator-link"
+              role="link"
+              tabindex="0"
+              :title="t('player.view_artist', { name: creator })"
+              @click="openCreator"
+              @keydown.enter="openCreator"
+            >{{ creator }}</span>
+            <template v-else>{{ creator }}</template>
+          </p>
           <p v-if="isCloud" class="hero-meta">{{ cloudSummary }}</p>
           <p v-else class="hero-meta">
             {{ t('player.track_count', { count: trackCount }) }} · {{ totalDuration }}
@@ -572,6 +671,16 @@ onMounted(() => {
             </button>
             <button class="hero-icon-btn" :title="t('common.multi_select')" @click="enterSelectionMode()">
               <span class="material-symbols-rounded">checklist</span>
+            </button>
+            <!-- 专辑评论入口：图标与播放页评论按钮保持一致 -->
+            <button
+              v-if="isAlbum"
+              class="hero-icon-btn"
+              :title="t('player.comments')"
+              :aria-label="t('player.comments')"
+              @click="showComments = true"
+            >
+              <span class="material-symbols-rounded">chat_bubble</span>
             </button>
           </div>
         </div>
@@ -639,9 +748,30 @@ onMounted(() => {
           </div>
           <div class="track-info">
             <div class="track-title">{{ track.title }}</div>
-            <div class="track-meta">{{ track.artist }}<span v-if="track.album" class="track-meta-album"> · {{ track.album }}</span></div>
+            <div class="track-meta">
+              <span
+                class="meta-link"
+                :class="{ 'meta-link--static': !track.artistId }"
+                @click.stop="openTrackArtistMenu($event, track)"
+              >{{ track.artist }}</span>
+              <span v-if="track.album" class="track-meta-album">
+                <span class="meta-sep"> · </span>
+                <span
+                  class="meta-link"
+                  :class="{ 'meta-link--static': !track.albumId }"
+                  @click.stop="track.albumId && openAlbumPage(track.albumId)"
+                >{{ track.album }}</span>
+              </span>
+            </div>
           </div>
-          <div class="track-album">{{ track.album }}</div>
+          <div class="track-album">
+            <span
+              v-if="track.album"
+              class="meta-link"
+              :class="{ 'meta-link--static': !track.albumId }"
+              @click.stop="track.albumId && openAlbumPage(track.albumId)"
+            >{{ track.album }}</span>
+          </div>
           <div class="track-duration">{{ formatDuration(track.durationMs) }}</div>
           <button v-if="!selectionMode" class="track-more" @click.stop="openTrackMenu($event, track)">
             <span class="material-symbols-rounded">more_vert</span>
@@ -667,12 +797,43 @@ onMounted(() => {
       @click="handleTrackMenuClick"
     />
 
+    <ContextMenu
+      :open="artistMenu.show"
+      :x="artistMenu.x"
+      :y="artistMenu.y"
+      :items="artistMenu.items"
+      @update:open="artistMenu.show = $event"
+      @click="handleArtistMenuClick"
+    />
+
     <AddToPlaylistDialog v-model:open="showAddToPlaylist" :track="addToPlaylistTarget" :tracks="addToPlaylistTargets" />
+    <CommentsPanel v-model:open="showComments" :track="null" :album-id="albumId" />
   </div>
 </template>
 
 <style scoped lang="scss">
 @use '@/styles/detail-view.scss' as *;
+
+.creator-link,
+.meta-link {
+  cursor: pointer;
+  transition: color var(--duration-short);
+
+  &:hover,
+  &:focus-visible {
+    color: var(--md-primary);
+    text-decoration: underline;
+  }
+
+  &.meta-link--static {
+    cursor: inherit;
+    pointer-events: none;
+  }
+}
+
+.meta-sep {
+  white-space: pre;
+}
 
 .play-all-btn:disabled { opacity: 0.45; cursor: default; filter: none; box-shadow: none; }
 

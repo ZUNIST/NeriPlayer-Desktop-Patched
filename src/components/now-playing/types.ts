@@ -49,6 +49,7 @@ export interface YoutubeCreator {
 export interface ArtistLink {
   id: string
   name: string
+  avatarUrl?: string
   route: { name: string; params: Record<string, string>; query?: Record<string, string> }
 }
 
@@ -57,6 +58,7 @@ export interface NowPlayingIpc {
   parseLrc: (content: string) => Promise<unknown[]>
   search: (query: string, platform: InfoSearchPlatform) => Promise<InfoSearchResult[]>
   getNeteaseSongDetail: (songId: number) => Promise<NeteaseSongDetail | null>
+  getNeteaseArtistDetail?: (artistId: number) => Promise<unknown>
   resolveYoutubeCreators: (artist: string) => Promise<YoutubeCreator[]>
 }
 

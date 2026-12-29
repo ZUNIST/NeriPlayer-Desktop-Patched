@@ -60,6 +60,8 @@ export interface AppSettings {
   showCoverBadge: boolean
   showNowPlayingTitle: boolean
   showToolbarDock: boolean
+  /** 播放页进度条是否恢复旧版的左右波浪；默认 false = 纯呼吸 */
+  waveformLegacyWave: boolean
   showQualitySwitch: boolean
   showAudioCodec: boolean
   showAudioSpec: boolean
@@ -269,6 +271,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   showCoverBadge: true,
   showNowPlayingTitle: true,
   showToolbarDock: true,
+  waveformLegacyWave: false,
   showQualitySwitch: false,
   showAudioCodec: true,
   showAudioSpec: true,
@@ -768,6 +771,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const showCoverBadge = ref(initial.showCoverBadge)
   const showNowPlayingTitle = ref(initial.showNowPlayingTitle)
   const showToolbarDock = ref(initial.showToolbarDock)
+  const waveformLegacyWave = ref(initial.waveformLegacyWave)
   const showQualitySwitch = ref(initial.showQualitySwitch)
   const showAudioCodec = ref(initial.showAudioCodec)
   const showAudioSpec = ref(initial.showAudioSpec)
@@ -888,7 +892,7 @@ export const useSettingsStore = defineStore('settings', () => {
 
   const settingRefs: SettingRefs = {
     darkMode, themeColor, uiScale, textScale, backgroundTint, backgroundTintStrength, appIcon, appFontFamily, lyricFontFamily, locale, defaultScreen, libraryTabOrder, homeLayout, closeToTray, lightweightMode, autostartToTray, showCoverBadge,
-    showNowPlayingTitle, showToolbarDock, showQualitySwitch, showAudioCodec,
+    showNowPlayingTitle, showToolbarDock, waveformLegacyWave, showQualitySwitch, showAudioCodec,
     showAudioSpec, lyricFontScale, lyricTranslationScale, crossfade, normalizeVolume, multichannelDrc, volumeBalance, fadeIn,
     showAudioBitrate, showAudioFormat, showAudioChannels, showAudioSampleRate, showAudioBitDepth,
     fadeInDuration, fadeOutDuration, crossfadeNext, crossfadeInDuration,
@@ -1028,7 +1032,7 @@ export const useSettingsStore = defineStore('settings', () => {
   return {
     isHydrated, hydrate, snapshot, applySnapshot, persistNow, savedSnapshot,
     darkMode, themeColor, uiScale, textScale, backgroundTint, backgroundTintStrength, appIcon, appFontFamily, lyricFontFamily, locale, coverStyle,
-    defaultScreen, libraryTabOrder, homeLayout, closeToTray, lightweightMode, autostartToTray, showCoverBadge, showNowPlayingTitle, showToolbarDock,
+    defaultScreen, libraryTabOrder, homeLayout, closeToTray, lightweightMode, autostartToTray, showCoverBadge, showNowPlayingTitle, showToolbarDock, waveformLegacyWave,
     showQualitySwitch, showAudioCodec, showAudioSpec, lyricFontScale, lyricTranslationScale,
     showAudioBitrate, showAudioFormat, showAudioChannels, showAudioSampleRate, showAudioBitDepth,
     crossfade, normalizeVolume, multichannelDrc, volumeBalance, fadeIn, fadeInDuration, fadeOutDuration,

@@ -18,6 +18,7 @@ import {
 } from '@/utils/contextMenu'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
 
+const props = defineProps<{ overlay?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const player = usePlayerStore()
 const listenTogether = useListenTogetherStore()
@@ -321,7 +322,7 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
 </script>
 
 <template>
-  <div class="queue-overlay" @click.self="emit('close')">
+  <div class="queue-overlay" :class="{ 'queue-overlay--inline': overlay }" @click.self="emit('close')">
     <div class="queue-panel">
       <header class="queue-header">
         <h3>{{ t('player.queue') }}</h3>
@@ -478,6 +479,78 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
   .queue-panel { transform: translateX(100%); }
 }
 
+/* 覆盖模式：与评论区同一套深色玻璃规格，靠右浮在歌词区上方 */
+.queue-overlay--inline {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  padding: 0;
+  background: transparent;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+
+  .queue-panel {
+    width: 60%;
+    max-width: none;
+    height: calc(100% - 12px);
+    margin-right: 2px;
+    border-radius: 18px;
+    background: rgb(0 0 0 / 0.24);
+    backdrop-filter: blur(20px) saturate(150%);
+    border: 1px solid rgb(255 255 255 / 0.12);
+    color: #ffffff;
+    box-shadow: none;
+    overflow: hidden;
+
+    --md-on-surface: #ffffff;
+    --md-on-surface-variant: rgb(255 255 255 / 0.72);
+    --md-surface: rgb(255 255 255 / 0.08);
+    --md-surface-container: rgb(255 255 255 / 0.06);
+    --md-surface-container-high: rgb(255 255 255 / 0.11);
+    --md-surface-container-highest: rgb(255 255 255 / 0.16);
+    --md-outline-variant: rgb(255 255 255 / 0.14);
+    --hairline: rgb(255 255 255 / 0.14);
+
+    .queue-clear {
+      color: #ffffff;
+      border-color: rgb(255 255 255 / 0.28);
+      &:hover { background: rgb(255 255 255 / 0.1); }
+      &:focus-visible { outline-color: rgb(255 255 255 / 0.7); }
+    }
+
+    .queue-order-toggle {
+      color: rgb(255 255 255 / 0.9);
+      &:hover { background: rgb(255 255 255 / 0.1); }
+    }
+
+    .queue-item.active {
+      background: rgb(255 255 255 / 0.1);
+    }
+
+    .queue-item .qi-title { color: rgb(255 255 255 / 0.9); }
+    .queue-item.active .qi-title {
+      color: #ffffff;
+      font-weight: 600;
+      text-shadow: 0 0 10px rgb(255 255 255 / 0.35);
+    }
+
+    .queue-item .equalizer-bars .bar { background: #ffffff; }
+    .queue-item .qi-playing { color: #ffffff; }
+  }
+}
+
+/* 覆盖模式进场：比通用规则多一个 .queue-overlay 提升特异性，避免被右侧滑入覆盖 */
+.queue-overlay.queue-overlay--inline.queue-sheet-enter-from,
+.queue-overlay.queue-overlay--inline.queue-sheet-leave-to {
+  .queue-panel { transform: translateY(24px); opacity: 0; }
+}
+
+.queue-overlay.queue-overlay--inline.queue-sheet-enter-active .queue-panel,
+.queue-overlay.queue-overlay--inline.queue-sheet-leave-active .queue-panel {
+  transition: transform 260ms var(--ease-emphasized-decel), opacity 200ms ease;
+}
+
 .queue-header {
   display: flex;
   align-items: center;
@@ -503,15 +576,19 @@ function handleQueueContextMenuClick(item: ContextMenuActionItem) {
   text-align: center;
 }
 
+/* 中性细边胶囊：浮层里由 .queue-overlay--inline 覆盖成白字白边 */
 .queue-clear {
   font-size: var(--fs-12);
   font-weight: 500;
-  color: var(--md-error, #FFB4AB);
+  color: var(--md-on-surface);
+  background: transparent;
+  border: 1px solid var(--md-outline-variant);
   padding: 6px 12px;
   border-radius: var(--radius-full);
-  transition: background var(--duration-short);
+  transition: background var(--duration-short), border-color var(--duration-short);
 
-  &:hover { background: color-mix(in srgb, var(--md-error, #FFB4AB) 10%, transparent); }
+  &:hover { background: var(--md-surface-container-high); }
+  &:focus-visible { outline: 2px solid var(--md-primary); outline-offset: 2px; }
 }
 
 .queue-close,

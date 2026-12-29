@@ -21,6 +21,7 @@ import M3Dialog from '@/components/ui/M3Dialog.vue'
 import AddToPlaylistDialog from '@/components/AddToPlaylistDialog.vue'
 import TrackListHeader from '@/components/library/TrackListHeader.vue'
 import BilibiliCoverImage from '@/components/BilibiliCoverImage.vue'
+import ContextMenu from '@/components/ui/ContextMenu.vue'
 import ModContextMenu from '@/components/mods/app/ModContextMenu.vue'
 import LocateTrackFab from '@/components/LocateTrackFab.vue'
 import TrackSelectionToolbar from '@/components/TrackSelectionToolbar.vue'
@@ -35,6 +36,9 @@ import {
 import { isFavoritesPlaylist, localPlaylistDisplayName } from '@/modules/library/localPlaylists'
 import { recordPlaylistOpen } from '@/modules/library/playlistUsage'
 import { createLogger } from '@/utils/logger'
+import { neteaseSongArtists } from '@/modules/library/artistNavigation'
+import { asRecord, dig } from '@/utils/json'
+import { resolveNeteaseCover } from '@/utils/neteaseCover'
 import { formatTrackDuration as formatDuration } from '@/utils/timeFormat'
 
 const log = createLogger('local-playlist-view')
@@ -338,6 +342,88 @@ function closeTrackMenu() {
 }
 
 const { downloadMenuItem, downloadFromMenu } = useTrackDownloadMenu(() => trackMenu.value.track, closeTrackMenu)
+
+function neteaseSongIdOf(track: TrackInfo): number | null {
+  const match = /^netease:(\d+)$/.exec(track.id)
+  return match ? Number(match[1]) : null
+}
+
+function isNeteaseTrack(track: TrackInfo): boolean {
+  return neteaseSongIdOf(track) !== null
+}
+
+const artistMenu = ref<{ show: boolean; x: number; y: number; items: ContextMenuItem[] }>({
+  show: false, x: 0, y: 0, items: [],
+})
+const artistAvatarCache = new Map<string, string>()
+
+async function loadMenuArtistAvatars(artists: Array<{ id: number; name: string }>) {
+  await Promise.all(artists.map(async (artist) => {
+    const key = String(artist.id)
+    const cached = artistAvatarCache.get(key)
+    if (cached) {
+      artistMenu.value.items = artistMenu.value.items.map(item =>
+        !('separator' in item) && item.id === key ? { ...item, avatarUrl: cached } : item)
+      return
+    }
+    try {
+      const detail = await invoke<unknown>('get_netease_artist_detail', { artistId: artist.id })
+      const raw = asRecord(dig(detail, 'data', 'artist') || dig(detail, 'artist')) ?? {}
+      const url = resolveNeteaseCover(raw.img1v1Url, raw.picUrl, raw.avatar)
+      if (!url) return
+      artistAvatarCache.set(key, url)
+      artistMenu.value.items = artistMenu.value.items.map(item =>
+        !('separator' in item) && item.id === key ? { ...item, avatarUrl: url } : item)
+    } catch { /* 头像失败保持人形图标 */ }
+  }))
+}
+
+async function openTrackArtistMenu(event: MouseEvent, track: TrackInfo) {
+  const songId = neteaseSongIdOf(track)
+  if (!songId) return
+  try {
+    const detail = await invoke<any>('get_netease_song_detail', { songId })
+    const artists = neteaseSongArtists(detail, songId)
+    if (artists.length === 0) return
+    if (artists.length === 1) {
+      router.push({ name: 'netease-artist', params: { id: artists[0].id } })
+      return
+    }
+    artistMenu.value = {
+      show: true,
+      x: event.clientX,
+      y: event.clientY,
+      items: artists.map(artist =>
+        createContextMenuItem(artist.name, { id: String(artist.id), icon: 'person', avatarUrl: artistAvatarCache.get(String(artist.id)) })),
+    }
+    void loadMenuArtistAvatars(artists)
+  } catch (e) {
+    log.error('open track artist failed:', e)
+  }
+}
+
+function handleArtistMenuClick(item: ContextMenuActionItem) {
+  artistMenu.value.show = false
+  const id = Number(item.id)
+  if (Number.isSafeInteger(id) && id > 0) {
+    router.push({ name: 'netease-artist', params: { id } })
+  }
+}
+
+async function openTrackAlbum(track: TrackInfo) {
+  const songId = neteaseSongIdOf(track)
+  if (!songId) return
+  try {
+    const detail = await invoke<any>('get_netease_song_detail', { songId })
+    const song = (detail?.songs || []).find((item: any) => Number(item?.id) === songId)
+    const albumId = Number(song?.al?.id)
+    if (Number.isSafeInteger(albumId) && albumId > 0) {
+      router.push({ name: 'netease-album', params: { id: albumId } })
+    }
+  } catch (e) {
+    log.error('open track album failed:', e)
+  }
+}
 
 function openAddToPlaylist(track: TrackInfo) {
   closeTrackMenu()
@@ -1004,9 +1090,30 @@ onUnmounted(() => {
           </div>
           <div class="track-info">
             <div class="track-title">{{ track.title }}</div>
-            <div class="track-meta">{{ track.artist }}<span v-if="displayAlbum(track.album)" class="track-meta-album"> · {{ displayAlbum(track.album) }}</span></div>
+            <div class="track-meta">
+              <span
+                class="meta-link"
+                :class="{ 'meta-link--static': !isNeteaseTrack(track) }"
+                @click.stop="openTrackArtistMenu($event, track)"
+              >{{ track.artist }}</span>
+              <span v-if="displayAlbum(track.album)" class="track-meta-album">
+                <span class="meta-sep"> · </span>
+                <span
+                  class="meta-link"
+                  :class="{ 'meta-link--static': !isNeteaseTrack(track) }"
+                  @click.stop="openTrackAlbum(track)"
+                >{{ displayAlbum(track.album) }}</span>
+              </span>
+            </div>
           </div>
-          <div class="track-album">{{ displayAlbum(track.album) }}</div>
+          <div class="track-album">
+            <span
+              v-if="displayAlbum(track.album)"
+              class="meta-link"
+              :class="{ 'meta-link--static': !isNeteaseTrack(track) }"
+              @click.stop="openTrackAlbum(track)"
+            >{{ displayAlbum(track.album) }}</span>
+          </div>
           <span
             v-if="downloadStore.isDownloaded(track.id)"
             class="track-download-badge material-symbols-rounded filled"
@@ -1048,6 +1155,15 @@ onUnmounted(() => {
     />
 
     <!-- 删除确认对话框 -->
+    <ContextMenu
+      :open="artistMenu.show"
+      :x="artistMenu.x"
+      :y="artistMenu.y"
+      :items="artistMenu.items"
+      @update:open="artistMenu.show = $event"
+      @click="handleArtistMenuClick"
+    />
+
     <M3Dialog
       v-model:open="showRemoveDialog"
       :title="removeMode === 'batch' ? t('library.batch_remove_title') : t('library.remove_from_playlist')"
@@ -1315,5 +1431,24 @@ onUnmounted(() => {
   font-size: var(--fs-14);
   color: var(--md-on-surface-variant);
   line-height: 1.5;
+}
+
+.meta-link {
+  cursor: pointer;
+  transition: color var(--duration-short);
+
+  &:hover {
+    color: var(--md-primary);
+    text-decoration: underline;
+  }
+
+  &.meta-link--static {
+    cursor: inherit;
+    pointer-events: none;
+  }
+}
+
+.meta-sep {
+  white-space: pre;
 }
 </style>

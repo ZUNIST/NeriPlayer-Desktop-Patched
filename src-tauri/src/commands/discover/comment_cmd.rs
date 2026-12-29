@@ -438,9 +438,19 @@ fn validate_content(content: &str, limit: usize) -> AppResult<()> {
     Ok(())
 }
 
+/// 解析网易云评论 threadId：`album:<id>` → `R_AL_3_<id>`，其余按歌曲 id → `R_SO_4_<id>`
+fn netease_thread_id(target: &str) -> AppResult<String> {
+    if let Some(album_id) = target.trim().strip_prefix("album:") {
+        let id = parse_id(album_id, "netease album id")?;
+        return Ok(format!("R_AL_3_{id}"));
+    }
+    let song_id = parse_id(target, "netease song id")?;
+    Ok(format!("R_SO_4_{song_id}"))
+}
+
 // ---------- 命令 ----------
 
-/// platform: netease（target = 歌曲 id）| bilibili（target = BV 号或 av 号）
+/// platform: netease（target = 歌曲 id 或 album:<id>）| bilibili（target = BV 号或 av 号）
 /// sort: hot | newest | recommended（B 站没有推荐，按热门处理）
 #[tauri::command]
 pub async fn get_comments(
@@ -454,7 +464,7 @@ pub async fn get_comments(
     let page = page.unwrap_or(1).max(1);
     match platform.as_str() {
         "netease" => {
-            let song_id = parse_id(&target, "netease song id")?;
+            let thread_id = netease_thread_id(&target)?;
             let sort_type = match sort.as_str() {
                 "newest" => 3,
                 "recommended" => 99,
@@ -462,7 +472,7 @@ pub async fn get_comments(
             };
             let body = state
                 .netease()
-                .get_song_comments(song_id, page, PAGE_SIZE, sort_type, cursor.as_deref())
+                .get_resource_comments(&thread_id, page, PAGE_SIZE, sort_type, cursor.as_deref())
                 .await?;
             let data = &body["data"];
             let items = netease_items(data);
@@ -510,10 +520,10 @@ pub async fn get_comment_replies(
     let root = parse_id(&comment_id, "comment id")?;
     match platform.as_str() {
         "netease" => {
-            let song_id = parse_id(&target, "netease song id")?;
+            let thread_id = netease_thread_id(&target)?;
             let body = state
                 .netease()
-                .get_song_comment_replies(song_id, root, PAGE_SIZE, cursor.as_deref())
+                .get_resource_comment_replies(&thread_id, root, PAGE_SIZE, cursor.as_deref())
                 .await?;
             let data = &body["data"];
             let items = netease_items(data);
@@ -622,7 +632,7 @@ pub async fn send_comment(
     match platform.as_str() {
         "netease" => {
             validate_content(&content, NETEASE_LENGTH_LIMIT)?;
-            let song_id = parse_id(&target, "netease song id")?;
+            let thread_id = netease_thread_id(&target)?;
             let reply_to = reply_to_id
                 .as_deref()
                 .map(|id| parse_id(id, "comment id"))
@@ -633,7 +643,7 @@ pub async fn send_comment(
             };
             let body = state
                 .netease()
-                .send_song_comment(&account, song_id, &content, reply_to, &token)
+                .send_resource_comment(&account, &thread_id, &content, reply_to, &token)
                 .await?;
             Ok(netease_result(&body))
         }
@@ -679,14 +689,14 @@ pub async fn set_comment_liked(
     let comment_id = parse_id(&comment_id, "comment id")?;
     match platform.as_str() {
         "netease" => {
-            let song_id = parse_id(&target, "netease song id")?;
+            let thread_id = netease_thread_id(&target)?;
             let (account, token) = match netease_comment_token(&state, &app).await {
                 Ok(minted) => minted,
                 Err(result) => return Ok(result),
             };
             let body = state
                 .netease()
-                .set_song_comment_liked(&account, song_id, comment_id, liked, &token)
+                .set_resource_comment_liked(&account, &thread_id, comment_id, liked, &token)
                 .await?;
             Ok(netease_result(&body))
         }

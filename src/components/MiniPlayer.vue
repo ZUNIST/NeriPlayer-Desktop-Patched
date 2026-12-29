@@ -377,7 +377,8 @@ defineExpose({
 .mini-player {
   position: fixed;
   bottom: 0;
-  left: var(--sidebar-width, 228px);
+  /* 通栏铺满整个窗口底部：控制组（.mp-body 三栏等宽）因此严格居中于整个窗口 */
+  left: 0;
   right: 0;
   z-index: 100;
   height: var(--mini-player-height, 76px);
