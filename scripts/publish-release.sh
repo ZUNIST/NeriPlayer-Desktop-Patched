@@ -118,7 +118,7 @@ ls -lh "$ASSET_DIR"
 echo "== 7/8 发布 Release =="
 NOTES_ARGS=()
 if [[ -n "$NOTES" ]]; then NOTES_ARGS=(--notes-file "$NOTES"); else NOTES_ARGS=(--notes "本库签名发布 ${TAG}"); fi
-TARGET="$(git -C "$PROJECT" rev-parse HEAD)"
+TARGET="$(gh api "repos/${REPO}/git/ref/heads/main" --jq .object.sha)"
 gh release create "$TAG" --repo "$REPO" --target "$TARGET" --title "${TAG} · 本库签名发布" \
   "${NOTES_ARGS[@]}" "${RELEASE_DIR}/${ZIP_NAME}" \
   "$ASSET_DIR"/*.update "$ASSET_DIR/neri-update.json" "$ASSET_DIR/neri-update.json.sig"
