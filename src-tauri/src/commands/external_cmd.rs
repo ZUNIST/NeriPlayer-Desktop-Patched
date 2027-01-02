@@ -88,7 +88,7 @@ mod tests {
     #[test]
     fn only_known_sites_over_https_are_opened() {
         for url in [
-            "https://github.com/cwuom/NeriPlayer-Desktop/releases",
+            "https://github.com/ZUNIST/NeriPlayer-Desktop-Patched/releases",
             "https://music.163.com/#/playlist?id=1",
             "https://space.bilibili.com/1/favlist",
         ] {

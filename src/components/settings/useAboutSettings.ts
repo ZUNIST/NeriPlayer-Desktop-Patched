@@ -8,7 +8,7 @@ import { usePlayerStore } from '@/stores/player'
 import { useToastStore } from '@/stores/toast'
 import { displayBuildVersion, settingsLog as log, type BuildInfo, type SettingsIpc } from './settingsShared'
 
-export const PROJECT_REPOSITORY_URL = 'https://github.com/cwuom/NeriPlayer-Desktop'
+export const PROJECT_REPOSITORY_URL = 'https://github.com/ZUNIST/NeriPlayer-Desktop-Patched'
 export const FFMPEG_LEGAL_URL = 'https://ffmpeg.org/legal.html'
 
 /** 关于分区：版本信息与复制、开发者模式 7-tap 解锁、外部链接 */

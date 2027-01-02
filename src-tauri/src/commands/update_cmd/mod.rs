@@ -13,7 +13,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
 const MANIFEST_URL: &str =
-    "https://github.com/cwuom/NeriPlayer-Desktop/releases/latest/download/neri-update.json";
+    "https://github.com/ZUNIST/NeriPlayer-Desktop-Patched/releases/latest/download/neri-update.json";
 const PUBLIC_KEY_FILE: &str = include_str!("../../../update-public-key.txt");
 pub const PROGRESS_EVENT: &str = "update:progress";
 /// 进度事件节流，避免每个网络分块都跨进程通知一次前端

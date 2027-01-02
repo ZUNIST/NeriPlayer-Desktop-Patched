@@ -41,7 +41,7 @@ const ERROR_CODES: readonly UpdateErrorCode[] = [
   'network', 'signature', 'manifest', 'corrupted', 'permission', 'io', 'cancelled', 'busy', 'noUpdate', 'unknown',
 ]
 
-export const RELEASES_URL = 'https://github.com/cwuom/NeriPlayer-Desktop/releases/latest'
+export const RELEASES_URL = 'https://github.com/ZUNIST/NeriPlayer-Desktop-Patched/releases/latest'
 
 /** 自动检查的最小间隔：启动频繁时不必每次都请求 */
 export const AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
