@@ -117,6 +117,15 @@ fn main() {
         .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        // 启动时恢复上次的窗口尺寸/位置/最大化状态，退出时自动保存。
+        // main 的初始恢复与显示都交给 apply_window_state（见其文档注释）；
+        // 一次性验证窗口（netease-comment-token-<uuid>）不进状态文件。
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_filter(|label| label == "main" || label == "tray-popup")
+                .skip_initial_state("main")
+                .build(),
+        )
         .manage(AppState::new())
         .manage(neri_player_desktop::lan::LanService::default())
         .manage(update_cmd::UpdaterState::default())
@@ -124,6 +133,8 @@ fn main() {
         .manage(recommend_cmd::BiliDetailLoads::default())
         .setup(move |app| {
             let handle = app.handle().clone();
+            // 状态文件里的一次性验证窗口条目只在这里清一次；新增已被 with_filter 挡住
+            neri_player_desktop::window_state::cleanup_window_state_file(&handle);
             // 日志插件初始化时把 max_level 放到了 Trace，这里收回到设置的级别
             neri_player_desktop::logging::set_runtime_level(log_cfg.level);
             neri_player_desktop::startup::log_launch(&launch);

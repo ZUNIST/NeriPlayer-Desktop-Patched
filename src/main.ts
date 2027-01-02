@@ -60,7 +60,10 @@ async function mountWindow() {
   await bootMainWindow({
     mount: mountMainWindow,
     // Vue 挂载完成后显示窗口，避免闪烁；挂载失败也要显示，否则窗口一直藏着像是打不开
-    show: () => (isTauri() ? getCurrentWindow().show() : Promise.resolve()),
+    // 挂载完成后由 Rust 恢复窗口状态并一次性完成 show；命令失败时退回普通 show 兜底
+    show: () => (isTauri()
+      ? invoke<void>('apply_window_state').catch(async () => { await getCurrentWindow().show() })
+      : Promise.resolve()),
     onFailure: (error) => {
       bootLog.error('main window failed to mount:', describeBootError(error))
       const root = document.getElementById('app')

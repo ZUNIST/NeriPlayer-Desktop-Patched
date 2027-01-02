@@ -63,6 +63,7 @@ fn commands() -> Handler {
         desktop_lyrics_cmd::set_desktop_lyrics_lock,
         desktop_lyrics_cmd::desktop_lyrics_hit_region,
         desktop_lyrics_cmd::desktop_lyrics_action,
+        crate::window_state::apply_window_state,
         player_cmd::trace_playback_ui,
         player_cmd::begin_playback_request,
         player_cmd::abandon_previous_playback,
